@@ -35,6 +35,9 @@ pub struct MapTuning {
     pub ring_amp: f32,
     /// A frame older than this (no new sequence number) is treated as absent audio.
     pub stale_after_s: f32,
+    /// Strength of the music-reactive Spectrum / Aurora layers, 0..1 (Opus decision: default 1; owner placeholder Q-013).
+    /// 0 reproduces the pre-reactivity output byte for byte. A reversible test / debug knob, not a user setting.
+    pub music_mix: f32,
 }
 
 impl Default for MapTuning {
@@ -53,6 +56,7 @@ impl Default for MapTuning {
             ring_min_gap_s: 0.12,
             ring_amp: 0.15,
             stale_after_s: 0.25,
+            music_mix: 1.0,
         }
     }
 }
@@ -97,6 +101,8 @@ pub struct SceneMapper {
     orb_rot: f32,
     orb_az: [f32; 2],
     focus: FocusMap,
+    spectrum: SpectrumMap,
+    aurora: AuroraMap,
     onset_count: u32,
     /// Latest music descriptors, rest values while audio is stale/absent. CPU-side only; never packed.
     music: MusicFeatures,
@@ -757,12 +763,12 @@ impl FocusMap {
 // from level / agc / calm / build only. Nothing here claims BPM, genre, mood or sections.
 // Every constant is a PROVISIONAL engineering default for real-music tuning (Interactive Session 3).
 
-/// Absolute loudness ceiling 0..1: smoothstep over -50..-6 dBFS of the feature's level (-50 + 40 x level), gamma
-/// `LEVEL_GAMMA`. AGC (song-relative) never lifts a quiet song above this ceiling.
 /// DEVIATION from the Opus decision (gamma 0.8): `MusicFeatures::level` saturates at -10 dBFS, so with 0.8 the measured
 /// -6 / -30 dBFS ratio is 1.92 and the required >= 2x fails; 0.9 gives about 2.1x. Provisional, tune on real music.
 const LEVEL_GAMMA: f32 = 0.9;
 
+/// Absolute loudness ceiling 0..1: smoothstep over -50..-6 dBFS of the feature's level (-50 + 40 x level), gamma
+/// `LEVEL_GAMMA`. AGC (song-relative) never lifts a quiet song above this ceiling.
 fn level_ceil(level: f32) -> f32 {
     let db = -50.0 + 40.0 * fin(level).clamp(0.0, 1.0);
     smoothstep(-50.0, -6.0, db).powf(LEVEL_GAMMA)
@@ -900,7 +906,6 @@ pub struct SpectrumOut {
 /// environment layers (bass swell / mid body / treble tip glow, loudness-ceiled) and transient layers (cap flash,
 /// floor bloom, ring size) that exist only on a detected onset. Frequency identity: bass -> swell, ring size and
 /// floor bloom, mid -> haze and body brightness, treble -> tip glow, dust sparkle and cap tips.
-#[cfg_attr(not(test), allow(dead_code))] // wired into the mapper in the next slice
 struct SpectrumMap {
     bass: f32,
     mid: f32,
@@ -914,7 +919,6 @@ struct SpectrumMap {
     tint: Tint,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl SpectrumMap {
     fn new() -> Self {
         Self {
@@ -970,19 +974,21 @@ impl SpectrumMap {
             1.2,
         );
         // transient layers: ONLY inside the onset branch (not during the tracker's seed window, not in silence)
-        if let Some(strength) = event
-            && !silent
-            && !m.seeding
-        {
-            let class = event_class(grp);
-            let (a, b) = [(0, 1), (2, 3), (4, 5)][class];
-            let accent = c(m.accent[a]).max(c(m.accent[b]));
-            let gain = (0.6 * c(strength) * ceil).clamp(0.0, 0.6) * self.resume.onset_gain();
-            self.flash[class].fire(gain);
-            self.ring_size = [
-                0.15 + 0.30 * (accent / 0.35).clamp(0.0, 1.0),
-                self.ring_size[0],
-            ];
+        if let Some(strength) = event {
+            if silent || m.seeding {
+                // the ring still spawns (the mapper's legacy ring) but carries no music size and no flash
+                self.ring_size = [0.0, self.ring_size[0]];
+            } else {
+                let class = event_class(grp);
+                let (a, b) = [(0, 1), (2, 3), (4, 5)][class];
+                let accent = c(m.accent[a]).max(c(m.accent[b]));
+                let gain = (0.6 * c(strength) * ceil).clamp(0.0, 0.6) * self.resume.onset_gain();
+                self.flash[class].fire(gain);
+                self.ring_size = [
+                    0.15 + 0.30 * (accent / 0.35).clamp(0.0, 1.0),
+                    self.ring_size[0],
+                ];
+            }
         }
         let flash = [0, 1, 2].map(|i| self.flash[i].step(dt));
         // after the loudness ceiling: build lifts glow/haze by up to 15 %
@@ -1019,7 +1025,6 @@ pub struct AuroraOut {
 
 /// Aurora identity = harmony / sustain: flow speed from level x calm, shimmer from the short mid band, hue from
 /// the centroid (shared tint); no flash, no rings. Experimental scene: deliberately small.
-#[cfg_attr(not(test), allow(dead_code))] // wired into the mapper in the next slice
 struct AuroraMap {
     flow: f32,
     shimmer: f32,
@@ -1038,7 +1043,6 @@ fn fold_front(p: f32) -> f32 {
     0.15 + 0.7 * if u < 1.0 { u } else { 2.0 - u }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl AuroraMap {
     fn new() -> Self {
         Self {
@@ -1125,6 +1129,8 @@ impl SceneMapper {
             orb_rot: 0.0,
             orb_az: [0.5; 2],
             focus: FocusMap::new(),
+            spectrum: SpectrumMap::new(),
+            aurora: AuroraMap::new(),
             onset_count: 0,
             slot_map,
             music: MusicFeatures::default(),
@@ -1220,6 +1226,34 @@ impl SceneMapper {
             *b = fin(f.group_medium[self.slot_map[i].1]).clamp(0.0, 1.0);
         }
 
+        // ---- fast: onset impulses (real onsets only; refractory; capped) -------------------------
+        // `event` is Some(strength) exactly when a ring spawns now: the only door to every music transient below.
+        for r in &mut self.rings {
+            r[0] = (r[0] + dt).min(100.0);
+        }
+        self.since_onset += dt;
+        let mut event = None;
+        if live && !silent && input.onsets > 0 && self.since_onset >= self.tune.ring_min_gap_s {
+            self.since_onset = 0.0;
+            self.onset_count = self.onset_count.wrapping_add(1);
+            self.rings[1] = self.rings[0];
+            self.orb_az[1] = self.orb_az[0];
+            self.orb_az[0] = (self.onset_count as f32 * 0.618_034).fract();
+            let amp = self.tune.ring_amp * fin(input.onset_strength).clamp(0.0, 1.0);
+            self.rings[0] = [0.0, amp.min(0.25)];
+            event = Some(fin(input.onset_strength).clamp(0.0, 1.0));
+        }
+        // Spectrum / Aurora music layers (pure maps of detected features). music_mix 0 = the legacy look, byte for byte.
+        let mm = fin(self.tune.music_mix).clamp(0.0, 1.0);
+        let sp = self
+            .spectrum
+            .update(&self.music, &f.group_fast, silent, event, dt);
+        let au = self
+            .aurora
+            .update(&self.music, &f.group_fast, silent, event, dt);
+        let scale = |v: f32| if mm > 0.0 { v * mm } else { 0.0 };
+        let motion = 1.0 + (sp.motion - 1.0) * mm;
+
         // ---- medium: environment ---------------------------------------------------------------
         let gm = |g: usize| fin(f.group_medium[g]).clamp(0.0, 1.0);
         let gs = |g: usize| fin(f.group_slow[g]).clamp(0.0, 1.0);
@@ -1247,16 +1281,18 @@ impl SceneMapper {
         let tilt_t = ((bass - treble) / (bass + treble + 0.05)).clamp(-1.0, 1.0);
         self.tilt += (tilt_t - self.tilt) * (1.0 - (-dt / 4.0).exp());
         let tilt = self.tilt;
-        let warp = 0.15 + 0.35 * s;
+        let warp = (0.15 + 0.35 * s) * motion;
         let speed = 0.4 + 0.8 * s;
         self.scroll[0] += 0.02 * speed * dt;
         self.scroll[1] += 0.012 * speed * dt;
         // dust falls (0.015 + 0.04 s) screen heights per second = that many / 0.022 cells; one phase unit = 128 cells
-        self.dust = (self.dust + (0.015 + 0.04 * s) / 0.022 * dt / 128.0).fract();
+        self.dust = (self.dust + (0.015 + 0.04 * s) / 0.022 * dt * motion / 128.0).fract();
         // Aurora: ribbon phases advance faster with intensity; band levels bass -> treble.
         const PHASE_WRAP: f32 = 64.0;
         for (i, ph) in self.aurora_ph.iter_mut().enumerate() {
-            *ph = (*ph + dt * (0.04 + 0.20 * s) * (1.0 + 0.15 * i as f32)) % PHASE_WRAP;
+            let legacy = 0.04 + 0.20 * s;
+            let rate = legacy + (au.rate - legacy) * mm; // Aurora flow: level x calm (music_mix 0 = the legacy rate)
+            *ph = (*ph + dt * rate * (1.0 + 0.15 * i as f32)) % PHASE_WRAP;
         }
         let mut aurora_band = [0.0f32; 4];
         let mut count = [0u32; 4];
@@ -1308,20 +1344,6 @@ impl SceneMapper {
             [0, 1, 2].map(|i| 0.5 * (body[i] + accent[i])),
         ];
 
-        // ---- fast: onset impulses (real onsets only; refractory; capped) -------------------------
-        for r in &mut self.rings {
-            r[0] = (r[0] + dt).min(100.0);
-        }
-        self.since_onset += dt;
-        if live && !silent && input.onsets > 0 && self.since_onset >= self.tune.ring_min_gap_s {
-            self.since_onset = 0.0;
-            self.onset_count = self.onset_count.wrapping_add(1);
-            self.rings[1] = self.rings[0];
-            self.orb_az[1] = self.orb_az[0];
-            self.orb_az[0] = (self.onset_count as f32 * 0.618_034).fract();
-            let amp = self.tune.ring_amp * fin(input.onset_strength).clamp(0.0, 1.0);
-            self.rings[0] = [0.0, amp.min(0.25)];
-        }
         // Fluid: its own block (never packed into the shared uniform); uses last frame's music features.
         let fluid = self.fluid.update(
             &self.music,
@@ -1351,7 +1373,12 @@ impl SceneMapper {
             aurora_band,
             orb_flow: [self.orb_flow, self.orb_rot, self.orb_az[0], self.orb_az[1]],
             orb_band,
-            front_x0: (self.onset_count as f32 * 0.618_034).fract(),
+            // music_mix 0: the legacy golden-ratio origin; otherwise only a bass onset moves it (<= 0.08, eased)
+            front_x0: if mm > 0.0 {
+                au.front_x0
+            } else {
+                (self.onset_count as f32 * 0.618_034).fract()
+            },
             fx: mg_gfx::scene::Fx::default(), // the runner fills it from the scene switch
             // the runner adds geometry, cover weights, text pocket and bar to the music fields
             album,
@@ -1361,6 +1388,21 @@ impl SceneMapper {
             bars: self.bars,
             peaks: self.peaks,
             bright,
+            react: mg_gfx::scene::React {
+                flash: sp.layers.flash.map(scale),
+                ring_size: if mm > 0.0 {
+                    sp.layers.ring_size
+                } else {
+                    [0.0; 2]
+                },
+                haze: scale(sp.layers.haze),
+                glow: scale(sp.layers.glow),
+                swell: scale(sp.layers.swell),
+                bar_lift: scale(sp.layers.bar_lift),
+                hue: scale(sp.layers.hue),
+                bright: scale(sp.layers.bright),
+                shimmer: scale(au.shimmer),
+            },
         }
     }
 }
@@ -1445,6 +1487,15 @@ mod tests {
     #[test]
     fn aurora_bands_follow_frequency_and_phases_stay_wrapped_and_continuous() {
         let mut m = SceneMapper::new(MapTuning::default());
+        // loud, energetic music: the Aurora flow now follows the music features (level x calm), not the frame energy alone
+        m.observe_music(
+            &MusicFeatures {
+                level: 0.9,
+                calm: 0.0,
+                ..MusicFeatures::default()
+            },
+            true,
+        );
         // energy only in the lowest bands: ribbon 0 (bass) must be taller than ribbon 3 (treble)
         let mut bands = [0.0f32; mg_dsp::MAX_BANDS];
         for b in bands.iter_mut().take(10) {

@@ -471,3 +471,124 @@ fn orb_output_does_not_depend_on_music_features() {
     };
     assert_eq!(orb(&loud), orb(&MusicFeatures::default()));
 }
+
+fn run_mix(x: &[f32], mix: f32) -> Vec<Tick> {
+    let tune = MapTuning {
+        music_mix: mix,
+        ..MapTuning::default()
+    };
+    crate::sim::Sim::new(SR, 60.0, tune).run(x)
+}
+
+/// music_mix scales Spectrum / Aurora only: Orb (bands, flow, ripples) is identical at every mix, mix 0 has no music
+/// layer at all, and every packed value is finite at an intermediate mix.
+#[test]
+fn music_mix_never_touches_orb_and_zero_means_no_layers() {
+    let x = fx("demo", 8.0);
+    let (a, b, h) = (run_mix(&x, 0.0), run_mix(&x, 1.0), run_mix(&x, 0.5));
+    for ((a, b), h) in a.iter().zip(&b).zip(&h) {
+        assert_eq!(a.params.orb_band, b.params.orb_band);
+        assert_eq!(a.params.orb_flow, b.params.orb_flow);
+        assert_eq!(
+            a.params.rings, b.params.rings,
+            "the legacy rings are shared with Orb"
+        );
+        assert_eq!(
+            a.params.react,
+            mg_gfx::scene::React::default(),
+            "mix 0: no music layer"
+        );
+        assert!(
+            h.params
+                .pack((64, 64))
+                .chunks_exact(4)
+                .all(|c| { f32::from_ne_bytes([c[0], c[1], c[2], c[3]]).is_finite() })
+        );
+    }
+    let on = b
+        .iter()
+        .any(|t| t.params.react != mg_gfx::scene::React::default());
+    assert!(on, "mix 1 produces music layers");
+    // bar heights are driven by the raw bands only: identical at every mix
+    assert!(
+        a.iter()
+            .zip(&b)
+            .all(|(a, b)| a.params.bars == b.params.bars && a.params.peaks == b.params.peaks)
+    );
+}
+
+/// CPU-side impulse-to-tick offset of the transient channel (analysis window + mapper; no capture buffer, GPU or
+/// display): a kick on top of a steady pad, first tick whose flash exceeds 0.05, per sample rate.
+#[test]
+fn a_kick_flashes_within_three_ticks_at_every_rate() {
+    for sr in [44_100u32, 48_000, 96_000] {
+        let sec = |s: f32| (s * sr as f32) as usize;
+        let mut x = crate::sim::fixture("pad", sr).unwrap();
+        x.truncate(sec(6.0));
+        let at = sec(4.0);
+        for (i, v) in synth::kick_train(120.0, 1.0, 0.8, sr)
+            .0
+            .iter()
+            .skip(sec(0.25))
+            .enumerate()
+        {
+            if at + i < x.len() {
+                x[at + i] += v; // a single kick (the train starts 0.25 s in; the second one is dropped by the 0.3 s window below)
+            }
+        }
+        x.truncate(at + sec(0.4));
+        let t = crate::sim::Sim::new(sr, 60.0, MapTuning::default()).run(&x);
+        let impulse_tick = (at as f32 / sr as f32 * 60.0) as usize;
+        assert!(
+            t[..impulse_tick]
+                .iter()
+                .all(|k| k.params.react.flash == [0.0; 3]),
+            "{sr}: nothing before the kick"
+        );
+        let first = t
+            .iter()
+            .position(|k| k.params.react.flash.iter().sum::<f32>() > 0.05)
+            .expect("a flash");
+        eprintln!(
+            "REACT {sr} Hz kick -> flash: {} ticks ({:.1} ms of tick time), CPU only",
+            first - impulse_tick,
+            (first - impulse_tick) as f32 * 1000.0 / 60.0
+        );
+        assert!(
+            first >= impulse_tick && first - impulse_tick <= 3,
+            "{sr}: {} ticks",
+            first - impulse_tick
+        );
+    }
+}
+
+/// After a silence the first flash is at most half gain and nothing flashes in the seed window.
+#[test]
+fn music_resumes_after_silence_without_a_flash() {
+    let mut x = kick(5.0);
+    x.extend(vec![0.0; SR as usize * 3]);
+    let resume = x.len();
+    x.extend(kick(5.0));
+    let o = run(&x, 60.0);
+    let r = resume * 60 / SR as usize;
+    let steady = o[120..270]
+        .iter()
+        .map(|o| o.params.react.flash.iter().sum::<f32>())
+        .fold(0.0, f32::max);
+    assert!(steady > 0.2, "steady flash {steady}");
+    // the seed window (0.5 s) plus the first onset at half gain
+    let early = o[r..r + 60]
+        .iter()
+        .map(|o| o.params.react.flash.iter().sum::<f32>())
+        .fold(0.0, f32::max);
+    assert!(
+        early <= 0.5 * steady * 1.15,
+        "resume flash {early} vs steady {steady}"
+    );
+    assert!(
+        o[r..r + 27]
+            .iter()
+            .all(|o| o.params.react.flash.iter().sum::<f32>() == 0.0),
+        "no flash in the seed window"
+    );
+}

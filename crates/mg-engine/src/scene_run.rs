@@ -14,9 +14,9 @@ use crate::controls::{
     Availability, ButtonId, Click, ControlsUi, FrameInput, SEEK_STEP_LONG_S, SEEK_STEP_S, Toggles,
     key_seek_seconds, seek_seconds,
 };
+use crate::latency::LatencyHist;
 use crate::lyric_view::LyricSource;
 use crate::media_feed::MediaFeed;
-use crate::latency::LatencyHist;
 use crate::music_summary::MusicSummary;
 use crate::presentation::{GpuOp, Layout, Presentation, Ready, Worker, apply_album};
 use crate::scene_map::{Input, MapTuning, SceneMapper};
@@ -897,6 +897,8 @@ impl App {
             Source::Synth(_) => SceneMode::Synthetic,
         };
         let default_frame = AudioFrame::default();
+        // this frame's features first: the mapper's music layers must see the onset's own accent, not last frame's
+        self.mapper.observe_music(&music, fresh);
         let mut params = self.mapper.update(
             &Input {
                 frame: frame.as_ref().unwrap_or(&default_frame),
@@ -907,7 +909,6 @@ impl App {
             },
             dt as f32,
         );
-        self.mapper.observe_music(&music, fresh);
         if fresh {
             self.music_summary.add(self.mapper.music());
         }

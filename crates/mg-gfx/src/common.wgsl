@@ -28,6 +28,9 @@ struct U {
     ex3: vec4<f32>,  // aurora: onset-front origin x in .y; transition: bridge luma .x, breathing .z, iris .w
     ex4: vec4<f32>,  // orb: flow phase, rotation phase (cycles), ripple 0 and 1 impact azimuths
     ex5: vec4<f32>,  // orb: bass, mid, treble, breath
+    ex6: vec4<f32>,  // spectrum music layers: cap flash bass, mid, treble; ring 0 size (screen heights, 0 = legacy ring)
+    ex7: vec4<f32>,  // spectrum: ring 1 size; sustained additions to haze, glow, swell
+    ex8: vec4<f32>,  // spectrum bar brightness lift; centroid tint hue (rad), brightness; aurora shimmer
 };
 @group(0) @binding(0) var<uniform> u: U;
 
@@ -74,6 +77,20 @@ fn fbm(p: vec2<f32>) -> f32 {
 
 fn aces(x: vec3<f32>) -> vec3<f32> {
     return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+// Slow centroid tint (Spectrum and Aurora): a rotation of the linear colour about the grey axis (ex8.y radians, the
+// mapper limits it to +-10 degrees) and a brightness offset (ex8.z, +-0.06). Linear, so tinting the summed light equals
+// tinting every palette colour; identity (and exactly neutral) when both are 0.
+fn tint_rgb(c: vec3<f32>) -> vec3<f32> {
+    let k = cos(u.ex8.y);
+    let a = (1.0 - k) / 3.0;
+    let b = sin(u.ex8.y) * 0.57735027;
+    let m = mat3x3<f32>(
+        vec3<f32>(k + a, a + b, a - b),
+        vec3<f32>(a - b, k + a, a + b),
+        vec3<f32>(a + b, a - b, k + a));
+    return max(m * c, vec3<f32>(0.0)) * (1.0 + u.ex8.z);
 }
 
 fn sd_round_box(p: vec2<f32>, half: vec2<f32>, r: f32) -> f32 {

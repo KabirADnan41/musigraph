@@ -21,6 +21,8 @@ fn ribbon(i: i32, xw: f32, p: vec2<f32>, glow: f32, swell: f32) -> vec3<f32> {
     let f2 = u.c.w * exp(-u.c.z * 2.0) * exp(-sq((xw - (fract(u.ex3.y + 0.37) + 0.12 * u.c.z)) / 0.09));
     let front = min(f1 + f2, 0.2);
     var gain = 0.20 + 0.45 * glow + 0.8 * front;
+    // mid-band shimmer (ex8.w, from the short mid agc): a brightness texture that moves with the ribbon phase, +-25 % at most
+    gain *= 1.0 + 0.5 * u.ex8.w * (vnoise(vec2<f32>(xw * 40.0 + u.ex0[i] * 4.0, fi * 5.0)) - 0.5);
     if (i == 0) { gain += 0.30 * swell; }
     let intensity = prof * rays * gain * (0.35 + 0.65 * u.energy);
     var c = mix(u.pal2.rgb, u.pal1.rgb, clamp(d * 8.0, 0.0, 1.0));
@@ -67,6 +69,7 @@ fn fs(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     let land = smoothstep(ridge - 0.002, ridge + 0.002, p.y);
     col = mix(col, u.pal0.rgb * 0.012, land);
 
+    col = tint_rgb(col);                       // slow centroid tint (ex8.yz), identity at 0
     // tone map (keeps additive ribbons from clipping to white), vignette, markers, dither
     col = vec3<f32>(1.0) - exp(-1.4 * col);
     let vc = (p - vec2<f32>(0.5)) * vec2<f32>(1.0, 1.1);

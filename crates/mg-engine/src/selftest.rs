@@ -547,6 +547,129 @@ fn controls_previews(failures: &mut Vec<String>) -> bool {
     true
 }
 
+/// Music reactivity (Spectrum): kick, pad, hats and a silence-resume rendered headless. Checks that a kick flashes the
+/// bass caps and the floor, hats flash the tips, a pad flashes nothing and a resume after silence does not flash;
+/// with `MG_SCENE_DUMP=<dir>` writes one filmstrip PNG per case (6 frames, 3x2) into `<dir>/music-<case>.png`.
+/// Returns whether a GPU was available.
+fn music_checks(failures: &mut Vec<String>) -> bool {
+    let Ok(h) = headless() else { return false };
+    let scene = SceneSet::new_headless(&h.device);
+    let render = |p: &mg_gfx::scene::SceneParams, res: (u32, u32)| {
+        scene.render_offscreen_scenes(&h.device, &h.queue, res, p, SceneKind::Spectrum, &|_, _| {})
+    };
+    let mad = |a: &[u8], b: &[u8]| {
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| u64::from(x.abs_diff(*y)))
+            .sum::<u64>() as f64
+            / a.len() as f64
+    };
+    let sum = |t: &Tick| t.params.react.flash.iter().sum::<f32>();
+    // case name -> samples
+    let kick = fixture("kick", SR).expect("kick");
+    let mut resume = kick[..SR as usize * 4].to_vec();
+    resume.extend(vec![0.0; SR as usize * 3]);
+    resume.extend_from_slice(&kick[..SR as usize * 4]);
+    let cases: Vec<(&str, Vec<f32>)> = vec![
+        ("kick", kick[..SR as usize * 6].to_vec()),
+        (
+            "pad",
+            fixture("pad", SR).expect("pad")[..SR as usize * 6].to_vec(),
+        ),
+        (
+            "hats",
+            fixture("hats", SR).expect("hats")[..SR as usize * 6].to_vec(),
+        ),
+        ("resume", resume),
+    ];
+    let dump = std::env::var("MG_SCENE_DUMP").ok();
+    for (name, x) in cases {
+        let ticks = Sim::new(SR, FPS, MapTuning::default()).run(&x);
+        // the strongest flash tick after the first second (kick, hats) or the resume point
+        let from = if name == "resume" { 7 * 60 } else { 60 };
+        let peak = ticks[from..]
+            .iter()
+            .enumerate()
+            .fold((0usize, 0.0f32), |m, (i, t)| {
+                if sum(t) > m.1 { (i + from, sum(t)) } else { m }
+            });
+        let p = &ticks[peak.0].params;
+        let (Ok(on), Ok(off)) = (render(p, RES), {
+            let mut q = p.clone();
+            q.react.flash = [0.0; 3];
+            render(&q, RES)
+        }) else {
+            failures.push(format!("music/{name}: render failed"));
+            continue;
+        };
+        let d = mad(&on, &off);
+        println!(
+            "MUSIC {name:6} peak flash {:.2} (b/m/t {:.2?}) at tick {}: frame vs the same frame without the flash mad={d:.3}",
+            peak.1, p.react.flash, peak.0
+        );
+        match name {
+            "pad" if peak.1 > 0.0 => {
+                failures.push(format!("music/pad: a pad flashed ({:.2})", peak.1))
+            }
+            "kick" | "hats" if d.is_nan() || d <= 0.05 => {
+                failures.push(format!("music/{name}: the flash is invisible (mad {d:.3})"));
+            }
+            _ => {}
+        }
+        if name == "kick" && p.react.flash[0] <= p.react.flash[2] {
+            failures.push("music/kick: the kick must flash the bass, not the treble".into());
+        }
+        if name == "hats" && p.react.flash[2] <= p.react.flash[0] {
+            failures.push("music/hats: hats must flash the treble, not the bass".into());
+        }
+        if name == "resume" {
+            // nothing flashes in the 0.4 s after the sound returns
+            let r = 7 * 60;
+            if ticks[r..r + 24].iter().any(|t| sum(t) > 0.0) {
+                failures.push("music/resume: a flash in the seed window".into());
+            }
+        }
+        if let Some(dir) = &dump {
+            // six frames: for kick/hats around the strongest flash, for resume across the resume, for pad spread evenly
+            let at: [usize; 6] = match name {
+                "resume" => [
+                    6 * 60 + 30,
+                    7 * 60 + 12,
+                    7 * 60 + 36,
+                    7 * 60 + 54,
+                    8 * 60 + 12,
+                    9 * 60,
+                ],
+                "pad" => [90, 150, 210, 270, 330, 390],
+                _ => {
+                    let k = peak.0;
+                    [k.saturating_sub(4), k, k + 2, k + 5, k + 10, k + 20]
+                }
+            };
+            let (w, hgt) = (320u32, 180u32);
+            let mut sheet = vec![0u8; (w * 3 * hgt * 2 * 4) as usize];
+            for (n, &i) in at.iter().enumerate() {
+                let Some(t) = ticks.get(i.min(ticks.len() - 1)) else {
+                    continue;
+                };
+                if let Ok(img) = render(&t.params, (w, hgt)) {
+                    let img = srgb_view(&img);
+                    let (cx, cy) = ((n as u32 % 3) * w, (n as u32 / 3) * hgt);
+                    for row in 0..hgt {
+                        let s = (row * w * 4) as usize;
+                        let d = (((cy + row) * w * 3 + cx) * 4) as usize;
+                        sheet[d..d + (w * 4) as usize]
+                            .copy_from_slice(&img[s..s + (w * 4) as usize]);
+                    }
+                }
+            }
+            let png = mg_media::synth::png_rgba(w * 3, hgt * 2, &sheet);
+            let _ = std::fs::write(format!("{dir}/music-{name}.png"), png);
+        }
+    }
+    true
+}
+
 /// Orb: real analyzer + mapper on the synthetic fixtures, rendered headless (Orb scene only). Returns whether a
 /// GPU was available. Thresholds are on mean absolute byte difference (0..255) at 160x90 and sit well below the
 /// measured differences but far above render noise (identical params give 0).
@@ -1472,6 +1595,7 @@ pub fn run(allow_no_gpu: bool) -> i32 {
     gpu_seen |= album_previews(&mut failures);
     gpu_seen |= controls_previews(&mut failures);
     gpu_seen |= orb_checks(&mut failures);
+    gpu_seen |= music_checks(&mut failures);
     gpu_seen |= fluid_checks(&mut failures);
     gpu_seen |= focus_checks(&mut failures);
     gpu_seen |= panel_previews(&mut failures);
