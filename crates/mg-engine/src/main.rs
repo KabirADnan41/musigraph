@@ -3,12 +3,15 @@
 //! Options: `--backend dx12|vulkan|gl` `--seconds N` `--fullscreen` `--vsync on|off` `--scale F` (bench).
 
 mod controls;
+mod latency;
 mod levels;
 mod lyric_view;
 #[allow(dead_code)] // until wired into the lyrics flow
 mod lyrics_consent;
 mod media_feed;
 mod motion_pref;
+#[cfg(test)]
+mod multirate;
 mod music_summary;
 mod nowplaying;
 mod presentation;
