@@ -30,10 +30,10 @@ fn drive(ticks: &[Tick]) -> Vec<Out> {
             since = 0.0;
             t.onset_strength
         });
-        let g = t.frame.group_fast;
+        let (g, gm) = (t.frame.group_fast, t.frame.group_medium);
         out.push(Out {
-            s: s.update(&t.music, &g, t.frame.silent, ev, DT),
-            a: a.update(&t.music, &g, t.frame.silent, ev, DT),
+            s: s.update(&t.music, (&g, &gm), t.frame.silent, ev, DT),
+            a: a.update(&t.music, (&g, &gm), t.frame.silent, ev, DT),
             event: ev.is_some(),
         });
     }
@@ -152,6 +152,11 @@ fn steady_noise_has_no_periodic_transient_and_a_slow_noise_layer() {
     let x = at_db(synth::noise(5, 1.0, SR as usize * 40), -18.0);
     let o = drive(&run(&x, 60.0));
     let o = &o[600..]; // after the warm-up
+    assert_eq!(
+        o.iter().filter(|o| o.event).count(),
+        0,
+        "steady noise is not an onset"
+    );
     let series: Vec<f32> = o.iter().map(|o| flash_of(&o.s)).collect();
     let mean = series.iter().sum::<f32>() / series.len() as f32;
     let var: f32 = series.iter().map(|v| (v - mean).powi(2)).sum();
@@ -577,10 +582,14 @@ fn music_resumes_after_silence_without_a_flash() {
         .fold(0.0, f32::max);
     assert!(steady > 0.2, "steady flash {steady}");
     // the seed window (0.5 s) plus the first onset at half gain
-    let early = o[r..r + 60]
+    let early = o[r..r + 100]
         .iter()
         .map(|o| o.params.react.flash.iter().sum::<f32>())
         .fold(0.0, f32::max);
+    assert!(
+        early > 0.02,
+        "positive control: the first allowed onset after the seed window flashes ({early})"
+    );
     assert!(
         early <= 0.5 * steady * 1.15,
         "resume flash {early} vs steady {steady}"
@@ -591,4 +600,203 @@ fn music_resumes_after_silence_without_a_flash() {
             .all(|o| o.params.react.flash.iter().sum::<f32>() == 0.0),
         "no flash in the seed window"
     );
+}
+
+/// Single kicks at jittered gaps (no common period) on top of silence.
+fn jittered_kicks(shift_ticks: usize) -> Vec<f32> {
+    let one: Vec<f32> = synth::kick_train(120.0, 0.6, 0.8, SR)
+        .0
+        .into_iter()
+        .skip((0.25 * SR as f32) as usize)
+        .take((0.3 * SR as f32) as usize)
+        .collect();
+    let tick = SR as usize / 60;
+    let mut x = vec![0.0; shift_ticks * tick + SR as usize * 2];
+    let mut t = 0.0f32;
+    for gap in [
+        0.0, 0.37, 0.61, 0.43, 0.89, 0.37, 0.61, 0.43, 0.89, 0.37, 0.61, 0.43,
+    ] {
+        t += gap;
+        let at = shift_ticks * tick + SR as usize * 2 + (t * SR as f32) as usize;
+        x.resize(at + one.len() + SR as usize / 2, 0.0);
+        for (i, v) in one.iter().enumerate() {
+            x[at + i] += v;
+        }
+    }
+    x
+}
+
+fn flash_series(x: &[f32]) -> (Vec<f32>, Vec<usize>) {
+    let t = run(x, 60.0);
+    let spawns = (1..t.len())
+        .filter(|&i| {
+            t[i].params.rings[0][0] < 0.001
+                && t[i].params.rings[0][1] > 0.0
+                && t[i - 1].params.rings[0][0] > 0.01
+        })
+        .collect();
+    (
+        t.iter()
+            .map(|k| k.params.react.flash.iter().sum::<f32>())
+            .collect(),
+        spawns,
+    )
+}
+
+/// A hidden clock or tick counter would show as flash outside the onsets, as extra rising edges, or as a series that
+/// changes when the same music starts later. The kick gaps are jittered, so nothing periodic can hide in the input.
+#[test]
+fn flash_has_no_hidden_clock_it_follows_the_onsets_and_is_shift_invariant() {
+    let (f, spawns) = flash_series(&jittered_kicks(0));
+    assert!(spawns.len() >= 8, "spawns {}", spawns.len());
+    // (a) rising edges <-> onsets, and exactly 0 once an onset's decay is over
+    let edges: Vec<usize> = (1..f.len()).filter(|&i| f[i] > f[i - 1] + 1e-6).collect();
+    for &e in &edges {
+        assert!(
+            spawns.iter().any(|&s| e >= s && e <= s + 2),
+            "rising edge at tick {e} without an onset"
+        );
+    }
+    let mut clusters = 0;
+    for w in edges.windows(2) {
+        if w[1] > w[0] + 1 {
+            clusters += 1;
+        }
+    }
+    assert!(
+        clusters < spawns.len(),
+        "{clusters} edge clusters vs {} onsets",
+        spawns.len()
+    );
+    for (i, v) in f.iter().enumerate() {
+        let last = spawns
+            .iter()
+            .rev()
+            .find(|&&s| s <= i)
+            .map_or(f32::INFINITY, |&s| (i - s) as f32 * DT);
+        if last > 1.7 {
+            assert_eq!(
+                *v, 0.0,
+                "flash {v} at tick {i}, {last} s after the last onset"
+            );
+        }
+    }
+    // (b) the same music 16, 32, 48 ticks later (a multiple of the analysis hop pattern) gives the same series, shifted
+    for k in [16usize, 32, 48] {
+        let (g, _) = flash_series(&jittered_kicks(k));
+        for i in 0..f.len().min(g.len() - k) {
+            assert!(
+                (g[i + k] - f[i]).abs() < 1e-4,
+                "shift {k}: tick {i}: {} vs {}",
+                g[i + k],
+                f[i]
+            );
+        }
+    }
+}
+
+fn steady_with(accent: [f32; G]) -> MusicFeatures {
+    MusicFeatures { accent, ..steady() }
+}
+
+/// The class follows the onset's own rise, not the absolute level: a loud sustained bass under a hat is still treble.
+#[test]
+fn onsets_are_classed_by_their_own_rise() {
+    let fire = |fast: [f32; G], medium: [f32; G]| {
+        let mut s = SpectrumMap::new();
+        let m = steady();
+        feed(&mut s, &m, false, 3.0);
+        s.update(&m, (&fast, &medium), false, Some(1.0), DT)
+            .layers
+            .flash
+    };
+    // a loud sustained bass (fast = medium) with a hat rising on top: treble, not bass
+    let hat = fire(
+        [0.9, 0.9, 0.2, 0.2, 0.8, 0.8],
+        [0.9, 0.9, 0.2, 0.2, 0.1, 0.1],
+    );
+    assert!(
+        hat[2] > 0.0 && hat[0] == 0.0,
+        "hat over a loud bass: {hat:?}"
+    );
+    // the same sustained bass with a kick rising: bass
+    let kick = fire(
+        [0.97, 0.97, 0.2, 0.2, 0.1, 0.1],
+        [0.4, 0.4, 0.2, 0.2, 0.1, 0.1],
+    );
+    assert!(
+        kick[0] > 0.0 && kick[2] == 0.0,
+        "kick over a loud bass: {kick:?}"
+    );
+    // nothing rising: the absolute levels decide (the previous behaviour)
+    let flat = fire(
+        [0.9, 0.9, 0.2, 0.2, 0.1, 0.1],
+        [0.9, 0.9, 0.2, 0.2, 0.1, 0.1],
+    );
+    assert!(flat[0] > 0.0, "{flat:?}");
+}
+
+/// Cap flashes and the floor bloom start at most once per 0.34 s (rings keep the 0.12 s refractory).
+#[test]
+fn flash_starts_are_rate_limited() {
+    let mut s = SpectrumMap::new();
+    let m = steady_with([0.4; G]);
+    feed(&mut s, &m, false, 3.0);
+    let (mut starts, mut prev) = (0, 0.0f32);
+    let mut rings = Vec::new();
+    for i in 0..90 {
+        let ev = (i % 9 == 0).then_some(1.0); // an onset every 0.15 s for 1.5 s
+        let o = s.update(&m, &[0.9, 0.9, 0.0, 0.0, 0.0, 0.0], false, ev, DT);
+        let f = flash_of(&o);
+        starts += usize::from(f > prev + 1e-6 && prev < 0.5 * f);
+        prev = f;
+        rings.push(o.layers.ring_size[0]);
+    }
+    assert!(starts <= 5, "{starts} flash starts in 1.5 s");
+    assert!(
+        rings.iter().all(|r| *r > 0.0),
+        "every ring still gets its size"
+    );
+}
+
+/// Reduced motion: no flash, no floor bloom, no shimmer; the sustained layers stay.
+#[test]
+fn reduced_motion_turns_flash_bloom_and_shimmer_off() {
+    let mut map = SceneMapper::new(MapTuning::default());
+    let live = AudioFrame {
+        silent: false,
+        band_count: mg_dsp::MAX_BANDS,
+        rms_db: -12.0,
+        group_fast: [0.9, 0.9, 0.5, 0.5, 0.1, 0.1],
+        group_medium: [0.5; G],
+        energy: 0.7,
+        ..AudioFrame::default()
+    };
+    let m = steady_with([0.4; G]);
+    let run_map = |map: &mut SceneMapper| {
+        let (mut flash, mut shimmer, mut haze) = (0.0f32, 0.0f32, 0.0f32);
+        for i in 0..300 {
+            map.observe_music(&m, true);
+            let p = map.update(
+                &Input {
+                    frame: &live,
+                    onsets: u32::from(i % 30 == 0 && i > 60),
+                    onset_strength: 0.9,
+                    fresh: true,
+                    mode: SceneMode::Live,
+                },
+                DT,
+            );
+            flash = flash.max(p.react.flash.iter().sum());
+            shimmer = shimmer.max(p.react.shimmer);
+            haze = haze.max(p.react.haze);
+        }
+        (flash, shimmer, haze)
+    };
+    let (f, s, h) = run_map(&mut map);
+    assert!(f > 0.1 && s > 0.05 && h > 0.05, "normal: {f} {s} {h}");
+    let mut red = SceneMapper::new(MapTuning::default());
+    red.set_reduced_motion(true);
+    let (f, s, h) = run_map(&mut red);
+    assert!(f == 0.0 && s == 0.0 && h > 0.05, "reduced: {f} {s} {h}");
 }

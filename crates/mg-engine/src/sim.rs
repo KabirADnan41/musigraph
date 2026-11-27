@@ -600,9 +600,9 @@ mod tests {
         assert_eq!(pack_hash("kick", 0.0), 0x62ad_de97_0db8_b8d4);
         assert_eq!(pack_hash("demo", 0.0), 0x5fd9_bb52_3c3a_dc1e);
         // INTENTIONAL change (music reactivity, default music_mix 1): the bytes now include the music layers.
-        // Old (mix 0, unchanged above): kick 0x62ad_de97_0db8_b8d4, demo 0x5fd9_bb52_3c3a_dc1e. New values:
-        assert_eq!(pack_hash("kick", 1.0), 0x6035_f890_5393_3779);
-        assert_eq!(pack_hash("demo", 1.0), 0xe4a6_0fd1_bfd2_b0f6);
+        // Old (mix 0, unchanged above): kick 0x62ad_de97_0db8_b8d4, demo 0x5fd9_bb52_3c3a_dc1e. Values after the class/rate-limit pass (first M4 values: kick 0x6035_f890_5393_3779, demo 0xe4a6_0fd1_bfd2_b0f6):
+        assert_eq!(pack_hash("kick", 1.0), 0xcad9_d466_85fa_e3cf);
+        assert_eq!(pack_hash("demo", 1.0), 0x1a82_412b_5767_d68d);
     }
 
     /// Mean of a per-tick music value over the last second of a 6 s run.

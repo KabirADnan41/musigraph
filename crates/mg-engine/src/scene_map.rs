@@ -784,16 +784,56 @@ fn ar(y: &mut f32, x: f32, dt: f32, attack: f32, release: f32) {
     *y = ema(*y, x, dt, if x > *y { attack } else { release });
 }
 
-/// Frequency class of an onset from the frame's fast group levels: 0 bass (groups 0-1), 1 mid (2-3), 2 treble (4-5).
-fn event_class(grp: &[f32; mg_dsp::GROUPS]) -> usize {
-    let g = |a: usize, b: usize| fin(grp[a]).max(fin(grp[b]));
-    let (b, m, t) = (g(0, 1), g(2, 3), g(4, 5));
-    if b >= m && b >= t {
-        0
-    } else if m >= t {
-        1
+/// The frame's fast and medium group levels. The onset's own rise is `fast - medium` (a sustained band has none).
+#[derive(Clone, Copy)]
+struct Groups {
+    fast: [f32; mg_dsp::GROUPS],
+    medium: [f32; mg_dsp::GROUPS],
+}
+
+impl From<&[f32; mg_dsp::GROUPS]> for Groups {
+    /// Fast levels only (no sustained part known): every level counts as rise.
+    fn from(fast: &[f32; mg_dsp::GROUPS]) -> Self {
+        Self {
+            fast: *fast,
+            medium: [0.0; mg_dsp::GROUPS],
+        }
+    }
+}
+
+impl From<(&[f32; mg_dsp::GROUPS], &[f32; mg_dsp::GROUPS])> for Groups {
+    fn from((fast, medium): (&[f32; mg_dsp::GROUPS], &[f32; mg_dsp::GROUPS])) -> Self {
+        Self {
+            fast: *fast,
+            medium: *medium,
+        }
+    }
+}
+
+/// Frequency class of an onset by its OWN rise: per group max(fast - medium, 0), so a loud SUSTAINED bass cannot make
+/// every snare or hat read as bass (the AGC'd accents cannot be compared across groups: a quiet group's accent is as
+/// large as a loud one's). 0 bass (groups 0-1), 1 mid (2-3), 2 treble (4-5). With no rise at all the absolute fast
+/// levels decide.
+fn event_class(g: &Groups) -> usize {
+    let pick = |score: &dyn Fn(usize) -> f32| {
+        let m2 = |a: usize, b: usize| score(a).max(score(b));
+        let (b, m, t) = (m2(0, 1), m2(2, 3), m2(4, 5));
+        (
+            if b >= m && b >= t {
+                0
+            } else if m >= t {
+                1
+            } else {
+                2
+            },
+            b.max(m).max(t),
+        )
+    };
+    let (class, rise) = pick(&|i| (fin(g.fast[i]) - fin(g.medium[i])).max(0.0));
+    if rise > 0.02 {
+        class
     } else {
-        2
+        pick(&|i| fin(g.fast[i])).0
     }
 }
 
@@ -857,15 +897,6 @@ impl Resume {
             _ => 1.0,
         }
     }
-
-    /// Gain factor of an onset now (0.5 for the first one after silence).
-    fn onset_gain(&mut self) -> f32 {
-        if std::mem::take(&mut self.first_onset) {
-            0.5
-        } else {
-            1.0
-        }
-    }
 }
 
 /// Slow centroid tint shared by Spectrum and Aurora: hue +-10 degrees and brightness +-6 % from the spectral
@@ -916,6 +947,10 @@ struct SpectrumMap {
     flash: [Pulse; 3],
     ring_size: [f32; 2],
     resume: Resume,
+    /// Seconds until the next cap flash / floor bloom may start (<= 1 per 0.34 s; rings keep the 0.12 s refractory).
+    flash_wait: f32,
+    /// Reduced motion: no flash, no bloom (sustained layers stay).
+    reduced: bool,
     tint: Tint,
 }
 
@@ -931,6 +966,8 @@ impl SpectrumMap {
             flash: [Pulse::default(); 3],
             ring_size: [0.0; 2],
             resume: Resume::new(),
+            flash_wait: 0.0,
+            reduced: false,
             tint: Tint::default(),
         }
     }
@@ -939,11 +976,12 @@ impl SpectrumMap {
     fn update(
         &mut self,
         m: &MusicFeatures,
-        grp: &[f32; mg_dsp::GROUPS],
+        grp: impl Into<Groups>,
         silent: bool,
         event: Option<f32>,
         dt: f32,
     ) -> SpectrumOut {
+        let grp: Groups = grp.into();
         let c = |v: f32| fin(v).clamp(0.0, 1.0);
         let k = self.resume.step(silent, dt);
         let ceil = level_ceil(m.level);
@@ -973,17 +1011,23 @@ impl SpectrumMap {
             1.2,
             1.2,
         );
+        self.flash_wait = (self.flash_wait - dt).max(0.0);
         // transient layers: ONLY inside the onset branch (not during the tracker's seed window, not in silence)
         if let Some(strength) = event {
             if silent || m.seeding {
                 // the ring still spawns (the mapper's legacy ring) but carries no music size and no flash
                 self.ring_size = [0.0, self.ring_size[0]];
             } else {
-                let class = event_class(grp);
+                let class = event_class(&grp);
                 let (a, b) = [(0, 1), (2, 3), (4, 5)][class];
                 let accent = c(m.accent[a]).max(c(m.accent[b]));
-                let gain = (0.6 * c(strength) * ceil).clamp(0.0, 0.6) * self.resume.onset_gain();
-                self.flash[class].fire(gain);
+                let gain = (0.6 * c(strength) * ceil).clamp(0.0, 0.6)
+                    * if self.resume.first_onset { 0.5 } else { 1.0 };
+                if self.flash_wait <= 0.0 && !self.reduced {
+                    self.flash[class].fire(gain);
+                    self.flash_wait = FLASH_MIN_GAP_S;
+                    self.resume.first_onset = false;
+                }
                 self.ring_size = [
                     0.15 + 0.30 * (accent / 0.35).clamp(0.0, 1.0),
                     self.ring_size[0],
@@ -1032,8 +1076,11 @@ struct AuroraMap {
     front: f32,
     front_eased: f32,
     resume: Resume,
+    /// Reduced motion: no shimmer.
+    reduced: bool,
 }
 
+const FLASH_MIN_GAP_S: f32 = 0.34;
 const AURORA_FRONT_JUMP: f32 = 0.08;
 const AURORA_FRONT_TAU_S: f32 = 0.1;
 
@@ -1051,17 +1098,19 @@ impl AuroraMap {
             front: 0.35, // folds to the legacy default 0.5
             front_eased: 0.35,
             resume: Resume::new(),
+            reduced: false,
         }
     }
 
     fn update(
         &mut self,
         m: &MusicFeatures,
-        grp: &[f32; mg_dsp::GROUPS],
+        grp: impl Into<Groups>,
         silent: bool,
         event: Option<f32>,
         dt: f32,
     ) -> AuroraOut {
+        let grp: Groups = grp.into();
         let c = |v: f32| fin(v).clamp(0.0, 1.0);
         let k = self.resume.step(silent, dt);
         let ceil = level_ceil(m.level);
@@ -1080,14 +1129,18 @@ impl AuroraMap {
             0.12 * k,
             0.9,
         );
-        if event.is_some() && !silent && !m.seeding && event_class(grp) == 0 {
+        if event.is_some() && !silent && !m.seeding && event_class(&grp) == 0 {
             self.front += AURORA_FRONT_JUMP;
         }
         self.front_eased = ema(self.front_eased, self.front, dt, AURORA_FRONT_TAU_S);
         let calm = if silent { 1.0 } else { c(m.calm) };
         AuroraOut {
             rate: (0.04 + 0.20 * self.flow) * (1.0 - 0.4 * calm),
-            shimmer: self.shimmer.min(1.0),
+            shimmer: if self.reduced {
+                0.0
+            } else {
+                self.shimmer.min(1.0)
+            },
             front_x0: fold_front(self.front_eased),
         }
     }
@@ -1151,6 +1204,8 @@ impl SceneMapper {
     /// Reduced motion for Album Focus: haze flow x0.3, no swells, drops or dust twinkle.
     pub fn set_reduced_motion(&mut self, on: bool) {
         self.focus.reduced = on;
+        self.spectrum.reduced = on;
+        self.aurora.reduced = on;
     }
 
     /// Advances the scene by `dt` seconds (clamped to 0..0.25) and returns the parameters to draw.
@@ -1245,12 +1300,20 @@ impl SceneMapper {
         }
         // Spectrum / Aurora music layers (pure maps of detected features). music_mix 0 = the legacy look, byte for byte.
         let mm = fin(self.tune.music_mix).clamp(0.0, 1.0);
-        let sp = self
-            .spectrum
-            .update(&self.music, &f.group_fast, silent, event, dt);
-        let au = self
-            .aurora
-            .update(&self.music, &f.group_fast, silent, event, dt);
+        let sp = self.spectrum.update(
+            &self.music,
+            (&f.group_fast, &f.group_medium),
+            silent,
+            event,
+            dt,
+        );
+        let au = self.aurora.update(
+            &self.music,
+            (&f.group_fast, &f.group_medium),
+            silent,
+            event,
+            dt,
+        );
         let scale = |v: f32| if mm > 0.0 { v * mm } else { 0.0 };
         let motion = 1.0 + (sp.motion - 1.0) * mm;
 
