@@ -24,6 +24,27 @@ pub enum SceneMode {
     NoAudio,
 }
 
+/// Music-reactive layers of Spectrum and Aurora (the packed `ex6..ex8` block; every field 0 = the legacy look). All
+/// values are produced by detected features only (`scene_map::SpectrumMap`/`AuroraMap`); the shader just draws them.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct React {
+    /// Onset flash gain (0..0.6) of the bar-peak caps, per frequency class: bass, mid, treble. Bass also blooms the floor.
+    pub flash: [f32; 3],
+    /// Radius (screen heights, 0.15..0.45) of the two live rings; 0 = the legacy ring.
+    pub ring_size: [f32; 2],
+    /// Sustained, loudness-ceiled layers added to haze (mid body), tip glow / dust sparkle (treble), horizon swell (bass).
+    pub haze: f32,
+    pub glow: f32,
+    pub swell: f32,
+    /// Bar brightness lift (0..0.08) where the song-relative level is high; the bar HEIGHT is never touched.
+    pub bar_lift: f32,
+    /// Slow centroid tint: palette hue rotation (radians, +-10 degrees) and brightness offset (+-0.06).
+    pub hue: f32,
+    pub bright: f32,
+    /// Aurora ribbon shimmer (0..1) from the short mid band.
+    pub shimmer: f32,
+}
+
 /// Scene-transition look (all zero = the scene exactly as drawn without a transition). Veils run 0 visible .. 1
 /// hidden: per layer (atmosphere, geometry, particles) for the layered scenes, and a global one (last) for the
 /// scenes without separable layers. Packed into the free `ex2` and `ex3.xzw` slots; see `common.wgsl`.

@@ -55,6 +55,9 @@ pub struct MusicFeatures {
     pub calm: f32,
     /// 0..1: level rising over ~8 s, plus a rising centroid.
     pub build: f32,
+    /// True while the tracker is in its 0.5 s seed window after a (re)start: every slow state is tracking the input,
+    /// so `accent`, `build` and onsets carry no information yet. Additive; consumers hold their transient visuals.
+    pub seeding: bool,
 }
 
 impl Default for MusicFeatures {
@@ -71,6 +74,7 @@ impl Default for MusicFeatures {
             crest_db: 0.0,
             calm: 1.0,
             build: 0.0,
+            seeding: false,
         }
     }
 }
@@ -353,6 +357,7 @@ impl MusicTracker {
                 1.0,
             )
         };
+        out.seeding = seed;
         self.last = out;
         out
     }
@@ -717,6 +722,26 @@ mod tests {
                 ..AudioFrame::default()
             };
             assert!(all_finite(&[t.step(&f), t.step(&f)]));
+        }
+    }
+
+    /// `seeding` is true exactly while the tracker re-learns (the first 0.5 s of sound after the start or after a
+    /// silence of 0.5 s or more), never in silence and never in steady playback.
+    #[test]
+    fn seeding_covers_the_first_half_second_of_each_song_only() {
+        let mut x = pad(SR as usize); // 1 s of sound
+        x.extend(vec![0.0; SR as usize]); // 1 s of silence
+        x.extend(pad(SR as usize)); // sound again
+        let m = run(&x, 512);
+        let secs = |i: usize| i as f32 * 512.0 / SR as f32;
+        for (i, f) in m.iter().enumerate() {
+            let t = secs(i);
+            if t < 0.45 || (2.05..2.45).contains(&t) {
+                assert!(f.seeding, "t={t} seeding");
+            }
+            if (0.6..0.95).contains(&t) || (1.2..1.9).contains(&t) || t > 2.6 {
+                assert!(!f.seeding, "t={t} not seeding");
+            }
         }
     }
 }

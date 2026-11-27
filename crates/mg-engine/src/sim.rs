@@ -90,6 +90,8 @@ pub struct Tick {
     pub t: f32,
     pub frame: AudioFrame,
     pub onsets: u32,
+    /// Strongest onset strength (0..1) among this tick's onsets, as handed to the mapper.
+    pub onset_strength: f32,
     pub params: SceneParams,
     pub music: MusicFeatures,
 }
@@ -164,6 +166,7 @@ impl Sim {
                 t: self.ticks as f32 * dt,
                 frame: self.last,
                 onsets,
+                onset_strength: strength,
                 params,
                 music: *self.mapper.music(),
             });

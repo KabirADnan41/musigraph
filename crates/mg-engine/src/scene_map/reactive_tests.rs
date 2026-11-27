@@ -1,0 +1,433 @@
+//! Music-reactivity maps (Spectrum, Aurora): deterministic fixtures through the real analyzer, plus hand-built
+//! feature streams for the semantics that need exact inputs.
+
+use super::fluid_tests::{SR, fx, hats, kick, pad, run};
+use super::*;
+use crate::sim::Tick;
+use mg_dsp::synth;
+
+const DT: f32 = 1.0 / 60.0;
+const G: usize = mg_dsp::GROUPS;
+/// Aurora front origin before any onset.
+fn rest() -> f32 {
+    fold_front(0.35)
+}
+
+struct Out {
+    s: SpectrumOut,
+    a: AuroraOut,
+    event: bool,
+}
+
+/// Drives both maps from sim ticks as the mapper does: an event is a tick with an onset past the 0.12 s refractory.
+fn drive(ticks: &[Tick]) -> Vec<Out> {
+    let (mut s, mut a) = (SpectrumMap::new(), AuroraMap::new());
+    let mut since = 10.0f32;
+    let mut out = Vec::new();
+    for t in ticks {
+        since += DT;
+        let ev = (t.onsets > 0 && since >= 0.12 && !t.frame.silent).then(|| {
+            since = 0.0;
+            t.onset_strength
+        });
+        let g = t.frame.group_fast;
+        out.push(Out {
+            s: s.update(&t.music, &g, t.frame.silent, ev, DT),
+            a: a.update(&t.music, &g, t.frame.silent, ev, DT),
+            event: ev.is_some(),
+        });
+    }
+    out
+}
+
+fn flash_of(o: &SpectrumOut) -> f32 {
+    o.layers.flash.iter().sum()
+}
+
+fn at_db(mut x: Vec<f32>, db: f32) -> Vec<f32> {
+    let g = 10f32.powf(db / 20.0) / synth::rms(&x).max(1e-9);
+    x.iter_mut().for_each(|v| *v *= g);
+    x
+}
+
+fn env_sum(o: &SpectrumOut) -> f32 {
+    o.layers.haze + o.layers.glow + o.layers.swell
+}
+
+fn tail_mean(o: &[Out], secs: f32, f: impl Fn(&SpectrumOut) -> f32) -> f32 {
+    let n = (secs * 60.0) as usize;
+    o[o.len() - n..].iter().map(|o| f(&o.s)).sum::<f32>() / n as f32
+}
+
+/// A steady, loud, song-relative-high feature set.
+fn steady() -> MusicFeatures {
+    MusicFeatures {
+        agc: [0.8; G],
+        level: 0.8,
+        centroid: 0.5,
+        calm: 0.5,
+        ..MusicFeatures::default()
+    }
+}
+
+fn feed(s: &mut SpectrumMap, m: &MusicFeatures, silent: bool, secs: f32) -> Vec<SpectrumOut> {
+    (0..(secs * 60.0) as usize)
+        .map(|_| s.update(m, &[0.5; G], silent, None, DT))
+        .collect()
+}
+
+#[test]
+fn a_sustained_energetic_pad_creates_zero_events_and_zero_transients() {
+    let o = drive(&run(&pad(12.0), 60.0));
+    assert_eq!(o.iter().filter(|o| o.event).count(), 0, "pad has no onsets");
+    assert!(o.iter().all(|o| flash_of(&o.s) == 0.0));
+    assert!(o.iter().all(|o| o.s.layers.ring_size == [0.0; 2]));
+    assert!(
+        tail_mean(&o, 2.0, env_sum) > 0.05,
+        "the sustained layers carry the pad"
+    );
+    assert!(o.iter().all(|o| o.a.front_x0 == rest()));
+}
+
+#[test]
+fn transients_exist_only_after_a_detected_onset() {
+    let o = drive(&run(&kick(8.0), 60.0));
+    assert!(o.iter().filter(|o| o.event).count() >= 8);
+    let mut last_event = f32::NEG_INFINITY;
+    for (i, o) in o.iter().enumerate() {
+        let t = i as f32 * DT;
+        if o.event {
+            last_event = t;
+        }
+        if flash_of(&o.s) > 0.01 {
+            assert!(t - last_event < 0.9, "flash at {t} without a recent onset");
+        }
+        assert!(flash_of(&o.s) <= 0.6 + 1e-6);
+    }
+    // the first onsets fall in the tracker's seed window and are blocked by design; judge the settled ones
+    let peak = o[120..].iter().map(|o| flash_of(&o.s)).fold(0.0, f32::max);
+    assert!(peak > 0.05, "a kick flashes: {peak}");
+}
+
+#[test]
+fn the_pulse_has_a_15_ms_attack_and_a_180_ms_decay() {
+    let mut p = Pulse::default();
+    p.fire(0.6);
+    let mut t = 0.0f32;
+    while p.rising {
+        p.step(0.001);
+        t += 0.001;
+    }
+    assert!((t - 0.015).abs() < 0.002, "attack {t}");
+    for _ in 0..180 {
+        p.step(0.001);
+    }
+    assert!(
+        (p.v / 0.6 - (-1.0f32).exp()).abs() < 0.01,
+        "one tau: {}",
+        p.v / 0.6
+    );
+}
+
+#[test]
+fn bass_hits_flash_bass_and_hats_flash_treble() {
+    let k = drive(&run(&kick(8.0), 60.0));
+    let h = drive(&run(&hats(8.0), 60.0));
+    let peak = |o: &[Out], c: usize| o.iter().map(|o| o.s.layers.flash[c]).fold(0.0, f32::max);
+    eprintln!(
+        "REACT identity: kick flash b/m/t {:.2}/{:.2}/{:.2}  hats {:.2}/{:.2}/{:.2}",
+        peak(&k, 0),
+        peak(&k, 1),
+        peak(&k, 2),
+        peak(&h, 0),
+        peak(&h, 1),
+        peak(&h, 2)
+    );
+    assert!(peak(&k, 0) > 2.0 * peak(&k, 2), "kick is bass");
+    assert!(peak(&h, 2) > 2.0 * peak(&h, 0), "hats are treble");
+}
+
+#[test]
+fn steady_noise_has_no_periodic_transient_and_a_slow_noise_layer() {
+    let x = at_db(synth::noise(5, 1.0, SR as usize * 40), -18.0);
+    let o = drive(&run(&x, 60.0));
+    let o = &o[600..]; // after the warm-up
+    let series: Vec<f32> = o.iter().map(|o| flash_of(&o.s)).collect();
+    let mean = series.iter().sum::<f32>() / series.len() as f32;
+    let var: f32 = series.iter().map(|v| (v - mean).powi(2)).sum();
+    for lag in 6..120 {
+        let ac: f32 = series
+            .iter()
+            .zip(&series[lag..])
+            .map(|(a, b)| (a - mean) * (b - mean))
+            .sum();
+        let r = if var > 1e-9 { ac / var } else { 0.0 };
+        assert!(r < 0.1, "autocorrelation {r} at lag {lag}");
+    }
+    // the sustained (noise) layers move far slower than the weakest visible onset pulse (0.05 / 15 ms = 3.3 per s; it is the bound asserted below)
+    let max_slope = o
+        .windows(2)
+        .map(|w| (env_sum(&w[1].s) - env_sum(&w[0].s)).abs() / DT)
+        .fold(0.0, f32::max);
+    eprintln!(
+        "REACT noise: layer max slope {max_slope:.3}/s, events {}",
+        o.iter().filter(|o| o.event).count()
+    );
+    assert!(
+        max_slope < 0.05 / PULSE_ATTACK_S,
+        "noise layer slope {max_slope}"
+    );
+}
+
+#[test]
+fn absolute_loudness_orders_the_layers() {
+    let mean_layers = |db: f32| {
+        let x = at_db(synth::noise(5, 1.0, SR as usize * 12), db);
+        tail_mean(&drive(&run(&x, 60.0)), 4.0, env_sum)
+    };
+    let (q, m, l) = (mean_layers(-30.0), mean_layers(-18.0), mean_layers(-6.0));
+    eprintln!(
+        "REACT loudness -30/-18/-6 dBFS: {q:.4} {m:.4} {l:.4} (ratio {:.2})",
+        l / q
+    );
+    assert!(q < m && m < l, "strictly ordered: {q} {m} {l}");
+    assert!(l >= 2.0 * q, "ratio {}", l / q);
+}
+
+#[test]
+fn calm_scales_motion_only_and_build_lifts_after_the_ceiling() {
+    let run_with = |calm: f32, build: f32| {
+        let mut s = SpectrumMap::new();
+        let m = MusicFeatures {
+            calm,
+            build,
+            ..steady()
+        };
+        *feed(&mut s, &m, false, 30.0).last().unwrap()
+    };
+    let (calm, busy) = (run_with(1.0, 0.0), run_with(0.0, 0.0));
+    assert!((calm.motion - 0.6).abs() < 0.01 && (busy.motion - 1.0).abs() < 0.01);
+    assert_eq!(
+        calm.layers.haze, busy.layers.haze,
+        "calm never changes amplitude"
+    );
+    assert_eq!(calm.layers.glow, busy.layers.glow);
+    assert_eq!(calm.layers.swell, busy.layers.swell);
+    let built = run_with(0.0, 1.0);
+    assert!(
+        (built.layers.haze / busy.layers.haze - 1.15).abs() < 0.01,
+        "build +15 %"
+    );
+    assert!((built.layers.glow / busy.layers.glow - 1.15).abs() < 0.01);
+    assert_eq!(
+        built.layers.swell, busy.layers.swell,
+        "build lifts glow and haze only"
+    );
+}
+
+#[test]
+fn silence_fades_to_idle_and_resume_recovers_without_overshoot_or_flash() {
+    let m = steady();
+    let mut s = SpectrumMap::new();
+    feed(&mut s, &m, false, 8.0);
+    let steady_out = *feed(&mut s, &m, false, 1.0).last().unwrap();
+    assert!(env_sum(&steady_out) > 0.1);
+    // silence: idle (<= 20 % of steady) by 3 s
+    let off = feed(&mut s, &MusicFeatures::default(), true, 4.0);
+    assert!(
+        env_sum(&off[179]) < 0.2 * env_sum(&steady_out),
+        "3 s: {} vs {}",
+        env_sum(&off[179]),
+        env_sum(&steady_out)
+    );
+    // resume: the first onset after silence is at most half gain
+    let first = s.update(&m, &[0.9, 0.9, 0.1, 0.1, 0.1, 0.1], false, Some(1.0), DT);
+    assert!(
+        flash_of(&first) <= 0.5 * 0.6 * level_ceil(m.level) + 1e-4,
+        "first onset {}",
+        flash_of(&first)
+    );
+    // steady again: within +-10 % by 1.5 s after the resume, never above the steady value
+    let back = feed(&mut s, &m, false, 1.5);
+    let r = |i: usize| env_sum(&back[i]) / env_sum(&steady_out);
+    eprintln!("REACT recovery: 1.0 s {:.3}, 1.5 s {:.3}", r(59), r(88));
+    assert!((r(88) - 1.0).abs() <= 0.10, "1.5 s after resume: {}", r(88));
+    assert!(
+        back.iter()
+            .all(|o| env_sum(o) <= env_sum(&steady_out) * 1.0001),
+        "no overshoot"
+    );
+}
+
+#[test]
+fn the_seed_window_blocks_every_transient() {
+    let mut s = SpectrumMap::new();
+    let m = MusicFeatures {
+        seeding: true,
+        accent: [0.5; G],
+        ..steady()
+    };
+    for _ in 0..30 {
+        let o = s.update(&m, &[0.9; G], false, Some(1.0), DT);
+        assert_eq!(flash_of(&o), 0.0);
+        assert_eq!(o.layers.ring_size, [0.0; 2]);
+    }
+    let mut a = AuroraMap::new();
+    let x0 = a.update(&m, &[0.9; G], false, None, DT).front_x0;
+    assert_eq!(a.update(&m, &[0.9; G], false, Some(1.0), DT).front_x0, x0);
+}
+
+#[test]
+fn ring_size_follows_the_accent_between_015_and_045() {
+    for (accent, want) in [(0.0, 0.15), (0.175, 0.30), (0.35, 0.45), (5.0, 0.45)] {
+        let mut s = SpectrumMap::new();
+        let m = MusicFeatures {
+            accent: [accent; G],
+            ..steady()
+        };
+        feed(&mut s, &m, false, 3.0);
+        let o = s.update(&m, &[0.9, 0.9, 0.0, 0.0, 0.0, 0.0], false, Some(0.8), DT);
+        assert!(
+            (o.layers.ring_size[0] - want).abs() < 1e-4,
+            "{accent}: {}",
+            o.layers.ring_size[0]
+        );
+    }
+}
+
+#[test]
+fn the_centroid_tint_is_slow_bounded_and_ignores_onsets() {
+    let mut s = SpectrumMap::new();
+    let mut prev = 0.0f32;
+    let mut m = MusicFeatures {
+        centroid: 1.0,
+        ..steady()
+    };
+    let mut max_slew = 0.0f32;
+    for i in 0..(60 * 60) {
+        let ev = (i % 7 == 0).then_some(1.0);
+        let o = s.update(&m, &[0.9; G], false, ev, DT);
+        max_slew = max_slew.max(((o.layers.hue - prev) / DT).abs());
+        assert!(
+            o.layers.hue.abs() <= 10.0f32.to_radians() + 1e-6
+                && o.layers.bright.abs() <= 0.06 + 1e-6
+        );
+        prev = o.layers.hue;
+    }
+    assert!(
+        max_slew <= 1.0f32.to_radians() + 1e-4,
+        "slew {max_slew} rad/s"
+    );
+    assert!(prev > 8.0f32.to_radians(), "tint reached {prev} after 60 s");
+    m.centroid = 0.0;
+    let o = s.update(&m, &[0.9; G], false, None, DT);
+    assert!((o.layers.hue - prev).abs() <= 1.0f32.to_radians() * DT + 1e-6);
+}
+
+#[test]
+fn the_maps_are_deterministic_and_finite_for_hostile_input() {
+    let t = run(&fx("demo", 8.0), 60.0);
+    let (a, b) = (drive(&t), drive(&t));
+    assert!(a.iter().zip(&b).all(|(x, y)| x.s == y.s && x.a == y.a));
+    let (mut s, mut au) = (SpectrumMap::new(), AuroraMap::new());
+    let m = MusicFeatures {
+        agc: [f32::NAN; G],
+        accent: [f32::INFINITY; G],
+        level: f32::NAN,
+        centroid: f32::INFINITY,
+        calm: -3.0,
+        build: 9e9,
+        ..MusicFeatures::default()
+    };
+    for dt in [0.0, 1e-9, 0.016, 0.25] {
+        let g = [f32::NAN; G];
+        let o = s.update(&m, &g, false, Some(f32::NAN), dt);
+        let u = au.update(&m, &g, false, Some(f32::INFINITY), dt);
+        let l = o.layers;
+        let all = [
+            l.haze, l.glow, l.swell, l.bar_lift, l.hue, l.bright, o.motion, u.rate, u.shimmer,
+            u.front_x0,
+        ]
+        .into_iter()
+        .chain(l.flash)
+        .chain(l.ring_size);
+        assert!(all.into_iter().all(f32::is_finite), "dt {dt}");
+        assert!(l.haze <= 1.0 && l.glow <= 1.0 && l.swell <= 1.0);
+        assert!((0.15..=0.85).contains(&u.front_x0));
+    }
+}
+
+#[test]
+fn aurora_front_moves_only_on_bass_onsets_by_at_most_008_eased_over_0_3_s() {
+    let k = drive(&run(&kick(8.0), 60.0));
+    let h = drive(&run(&hats(8.0), 60.0));
+    assert!(
+        h.iter().all(|o| o.a.front_x0 == rest()),
+        "hats never move the front"
+    );
+    assert!(
+        k.iter().filter(|o| o.a.front_x0 != rest()).count() > 60,
+        "kicks do"
+    );
+    let step = |o: &[Out]| {
+        o.windows(2)
+            .map(|w| (w[1].a.front_x0 - w[0].a.front_x0).abs())
+            .fold(0.0, f32::max)
+    };
+    // one 0.08 jump eased with tau 0.1 s: the first tick moves 0.08 x (1 - e^(-dt/tau)); jumps 0.12 s apart never stack
+    assert!(
+        step(&k) <= 0.08 * (1.0 - (-DT / AURORA_FRONT_TAU_S).exp()) * 1.5 + 1e-4,
+        "step {}",
+        step(&k)
+    );
+    let (mut a, m, g) = (AuroraMap::new(), steady(), [0.9, 0.9, 0.0, 0.0, 0.0, 0.0]);
+    a.update(&m, &g, false, Some(1.0), DT);
+    for _ in 0..17 {
+        a.update(&m, &g, false, None, DT);
+    }
+    let x = a.update(&m, &g, false, None, DT).front_x0;
+    assert!((x - rest() - 0.08).abs() < 0.08 * 0.06, "settled at {x}");
+}
+
+#[test]
+fn aurora_flow_follows_level_and_calm_and_shimmer_follows_the_mid_band() {
+    let flow = |level: f32, calm: f32| {
+        let mut a = AuroraMap::new();
+        let m = MusicFeatures {
+            level,
+            calm,
+            ..steady()
+        };
+        let mut last = AuroraOut::default();
+        for _ in 0..600 {
+            last = a.update(&m, &[0.5; G], false, None, DT);
+        }
+        last
+    };
+    assert!(
+        flow(0.9, 0.0).rate > flow(0.5, 0.0).rate,
+        "louder flows faster"
+    );
+    assert!(
+        (flow(0.8, 1.0).rate / flow(0.8, 0.0).rate - 0.6).abs() < 1e-4,
+        "calm: 0.6x"
+    );
+    let sh = |agc: [f32; G]| {
+        let mut a = AuroraMap::new();
+        let m = MusicFeatures { agc, ..steady() };
+        let mut last = AuroraOut::default();
+        for _ in 0..300 {
+            last = a.update(&m, &[0.5; G], false, None, DT);
+        }
+        last.shimmer
+    };
+    assert!(
+        sh([0.0, 0.0, 0.9, 0.9, 0.0, 0.0]) > 0.1,
+        "mid agc drives the shimmer"
+    );
+    assert_eq!(
+        sh([0.9, 0.9, 0.0, 0.0, 0.9, 0.9]),
+        0.0,
+        "bass and treble do not"
+    );
+}
