@@ -431,3 +431,43 @@ fn aurora_flow_follows_level_and_calm_and_shimmer_follows_the_mid_band() {
         "bass and treble do not"
     );
 }
+
+/// Finding (M3): the Orb mapping reads the AudioFrame's `group_medium`, `energy` and the onset rings only. It does not
+/// read `MusicFeatures` (`SceneMapper::music` is read by Fluid and Focus). Orb is deliberately left unchanged.
+#[test]
+fn orb_output_does_not_depend_on_music_features() {
+    let f = AudioFrame {
+        silent: false,
+        band_count: mg_dsp::MAX_BANDS,
+        rms_db: -14.0,
+        group_medium: [0.2, 0.6, 0.5, 0.4, 0.3, 0.2],
+        energy: 0.6,
+        ..AudioFrame::default()
+    };
+    let orb = |m: &MusicFeatures| {
+        let mut map = SceneMapper::new(MapTuning::default());
+        let mut last = SceneParams::default();
+        for _ in 0..240 {
+            map.observe_music(m, true);
+            last = map.update(
+                &Input {
+                    frame: &f,
+                    onsets: 0,
+                    onset_strength: 0.0,
+                    fresh: true,
+                    mode: SceneMode::Live,
+                },
+                DT,
+            );
+        }
+        (last.orb_band, last.orb_flow)
+    };
+    let loud = MusicFeatures {
+        agc: [1.0; G],
+        level: 1.0,
+        calm: 0.0,
+        build: 1.0,
+        ..MusicFeatures::default()
+    };
+    assert_eq!(orb(&loud), orb(&MusicFeatures::default()));
+}

@@ -577,10 +577,12 @@ struct FocusMap {
     flow_v: f32,
     warp: f32,
     hue: f32,
-    swell: Smoother,
+    swell: f32,
     swell_hold: f32,
     swell_wait: f32,
-    drop: Smoother,
+    /// Seconds since the last detected onset: it CONFIRMS a swell or drop that is already rising, never starts one.
+    onset_age: f32,
+    drop: f32,
     drop_hold: f32,
     drop_wait: f32,
     twinkle: Smoother,
@@ -614,10 +616,11 @@ impl FocusMap {
             flow_v: FOCUS_FLOW_FLOOR,
             warp: 3.0,
             hue: 0.0,
-            swell: Smoother::new(80.0, 600.0),
+            swell: 0.0,
             swell_hold: 0.0,
             swell_wait: 0.0,
-            drop: Smoother::new(120.0, 900.0),
+            onset_age: 10.0,
+            drop: 0.0,
             drop_hold: 0.0,
             drop_wait: 0.0,
             twinkle: Smoother::new(25.0, 300.0),
@@ -631,9 +634,12 @@ impl FocusMap {
     }
 
     /// Fills the music fields of `FocusParams` (geometry, weights, text pocket and bar belong to the runner).
-    fn update(&mut self, m: &MusicFeatures, silent: bool, dt: f32) -> FocusParams {
+    /// `onset`: a detected onset happened this tick (the mapper's own count, not only the last analysis frame).
+    fn update(&mut self, m: &MusicFeatures, silent: bool, onset: bool, dt: f32) -> FocusParams {
         let c = |v: f32| fin(v).clamp(0.0, 1.0);
         let at = |a: &[f32; mg_dsp::GROUPS], i: usize| c(a[i]);
+        // the tracker's seed window: its accents carry no information yet, so they are zero here
+        let acc = |i: usize| if m.seeding { 0.0 } else { at(&m.accent, i) };
         let ease = |y: &mut f32, x: f32, tau: f32| *y = ema(*y, x, dt, tau);
         let (calm, build, level) = (c(m.calm), c(m.build), c(m.level));
         // I = (0.62 + 0.30 max(agc0, agc1)) x ceiling, attack 80 ms / release 900 ms; silence -> 0.50
@@ -643,18 +649,38 @@ impl FocusMap {
         } else {
             (0.62 + 0.30 * at(&m.agc, 0).max(at(&m.agc, 1))) * ceiling
         };
-        let base = self.spill.step(i_t, dt);
-        // swell: bass accent above 0.25 -> +10 % (tau 600 ms, refractory 250 ms)
+        // while seeding the spill may only release, never attack (no flash on a restart)
+        let base = self.spill.step(
+            if m.seeding {
+                i_t.min(self.spill.value())
+            } else {
+                i_t
+            },
+            dt,
+        );
+        self.onset_age = if onset && !silent {
+            0.0
+        } else {
+            (self.onset_age + dt).min(10.0)
+        };
+        // onset_density only changes how fast a swell / drop dies away (dense rhythm: down to 0.6x tau)
+        let decay = 1.0 - 0.4 * (fin(m.onset_density) / 4.0).clamp(0.0, 1.0);
+        // swell: bass accent above 0.25 CONFIRMED by a detected onset within 0.15 s -> +10 % (tau 600 ms, refractory 250 ms)
         self.swell_wait = (self.swell_wait - dt).max(0.0);
         self.swell_hold = (self.swell_hold - dt).max(0.0);
-        if !silent && !self.reduced && at(&m.accent, 1) > 0.25 && self.swell_wait == 0.0 {
+        if !silent
+            && !self.reduced
+            && acc(1) > 0.25
+            && self.onset_age < 0.15
+            && self.swell_wait == 0.0
+        {
             self.swell_wait = FOCUS_SWELL_REFRACTORY_S;
             self.swell_hold = 0.12;
         }
-        let swell = self
-            .swell
-            .step(if self.swell_hold > 0.0 { 1.0 } else { 0.0 }, dt);
-        // drop: the build level falls by 0.4 within one second -> +15 % over 900 ms
+        let swell_t = if self.swell_hold > 0.0 { 1.0 } else { 0.0 };
+        ar(&mut self.swell, swell_t, dt, 0.08, 0.6 * decay);
+        let swell = self.swell;
+        // drop: the build level falls by 0.4 within one second AND an onset came within that second -> +15 % over 900 ms
         self.build_tick += dt;
         if self.build_tick >= 0.1 {
             self.build_tick = 0.0;
@@ -664,13 +690,18 @@ impl FocusMap {
         let peak = self.build_ring.iter().copied().fold(0.0, f32::max);
         self.drop_wait = (self.drop_wait - dt).max(0.0);
         self.drop_hold = (self.drop_hold - dt).max(0.0);
-        if !silent && !self.reduced && peak - build >= 0.4 && self.drop_wait == 0.0 {
+        if !silent
+            && !self.reduced
+            && peak - build >= 0.4
+            && self.onset_age < 1.0
+            && self.drop_wait == 0.0
+        {
             self.drop_wait = FOCUS_DROP_REFRACTORY_S;
             self.drop_hold = 0.2;
         }
-        let drop = self
-            .drop
-            .step(if self.drop_hold > 0.0 { 1.0 } else { 0.0 }, dt);
+        let drop_t = if self.drop_hold > 0.0 { 1.0 } else { 0.0 };
+        ar(&mut self.drop, drop_t, dt, 0.12, 0.9 * decay);
+        let drop = self.drop;
         // k = 1 + 0.04 long1 (tau 8 s); flow v = (0.015 + 0.05 agc3)(1 - 0.6 calm) (tau 1.2 s); W = 3 + 1.5 build (tau 4 s)
         ease(&mut self.radius, 1.0 + 0.04 * at(&m.long, 1), 8.0);
         let v_t = if silent {
@@ -695,7 +726,7 @@ impl FocusMap {
         let tw_t = if silent || self.reduced {
             0.0
         } else {
-            (at(&m.accent, 5) / 0.3).clamp(0.0, 1.0)
+            (acc(5) / 0.3).clamp(0.0, 1.0)
         };
         let tw = self.twinkle.step(tw_t, dt).clamp(0.0, 1.0);
         let v = if self.reduced {
@@ -924,7 +955,13 @@ impl SpectrumMap {
             0.3 * k,
             1.5,
         );
-        ar(&mut self.build, if silent { 0.0 } else { c(m.build) }, dt, 4.0, 6.0);
+        ar(
+            &mut self.build,
+            if silent { 0.0 } else { c(m.build) },
+            dt,
+            4.0,
+            6.0,
+        );
         ar(
             &mut self.motion,
             1.0 - 0.4 * if silent { 1.0 } else { c(m.calm) },
@@ -942,7 +979,10 @@ impl SpectrumMap {
             let accent = c(m.accent[a]).max(c(m.accent[b]));
             let gain = (0.6 * c(strength) * ceil).clamp(0.0, 0.6) * self.resume.onset_gain();
             self.flash[class].fire(gain);
-            self.ring_size = [0.15 + 0.30 * (accent / 0.35).clamp(0.0, 1.0), self.ring_size[0]];
+            self.ring_size = [
+                0.15 + 0.30 * (accent / 0.35).clamp(0.0, 1.0),
+                self.ring_size[0],
+            ];
         }
         let flash = [0, 1, 2].map(|i| self.flash[i].step(dt));
         // after the loudness ceiling: build lifts glow/haze by up to 15 %
@@ -1021,7 +1061,13 @@ impl AuroraMap {
         let c = |v: f32| fin(v).clamp(0.0, 1.0);
         let k = self.resume.step(silent, dt);
         let ceil = level_ceil(m.level);
-        ar(&mut self.flow, if silent { 0.0 } else { ceil }, dt, 0.3 * k, 1.5);
+        ar(
+            &mut self.flow,
+            if silent { 0.0 } else { ceil },
+            dt,
+            0.3 * k,
+            1.5,
+        );
         let mid = c(m.agc[2]).max(c(m.agc[3]));
         ar(
             &mut self.shimmer,
@@ -1287,7 +1333,8 @@ impl SceneMapper {
         );
 
         // Album Focus: its own block, from last frame's music features like Fluid
-        let album = self.focus.update(&self.music, silent, dt);
+        let onset = live && !silent && (input.onsets > 0 || self.music.onset_event);
+        let album = self.focus.update(&self.music, silent, onset, dt);
 
         SceneParams {
             fluid,
@@ -2796,6 +2843,7 @@ mod focus_tests {
             m.accent[5] = 0.5;
             if i.is_multiple_of(20) {
                 m.accent[1] = 0.6;
+                m.onset_event = true;
             }
         };
         let (n, r) = (feed_with(false, 6.0, busy), feed_with(true, 6.0, busy));
@@ -2860,6 +2908,7 @@ mod focus_tests {
         let sw = feed(3.0, |i, m| {
             if (60..63).contains(&i) {
                 m.accent[1] = 0.6;
+                m.onset_event = true;
             }
         });
         let peak = sw.iter().map(|a| a.spill).fold(0.0, f32::max);
@@ -2868,17 +2917,112 @@ mod focus_tests {
             "swell {peak} vs {rest}"
         );
         // a build that falls from 0.9 to 0.2 inside one second
-        let dr = feed(5.0, |i, m| m.build = if i < 120 { 0.9 } else { 0.2 });
+        let dr = feed(5.0, |i, m| {
+            m.build = if i < 120 { 0.9 } else { 0.2 };
+            m.onset_event = i == 125; // the drop's downbeat
+        });
         let peak = dr.iter().map(|a| a.spill).fold(0.0, f32::max);
         assert!(peak > rest * 1.07, "drop {peak} vs {rest}");
         // accents closer than the refractory 250 ms are one swell: four accents 100 ms apart stay under +12 %
         let burst = feed(3.0, |i, m| {
             if [60, 66, 72, 78].contains(&i) {
                 m.accent[1] = 0.6;
+                m.onset_event = true;
             }
         });
         let peak = burst.iter().map(|a| a.spill).fold(0.0, f32::max);
         assert!(peak < rest * 1.12, "refractory: {peak} vs {rest}");
+    }
+
+    /// An accent alone never starts a swell and a falling build alone never starts a drop: a detected onset only
+    /// CONFIRMS one that is already rising.
+    #[test]
+    fn swells_and_drops_need_a_confirming_onset() {
+        let rest = feed(3.0, |_, _| {}).last().unwrap().spill;
+        let peak = |t: &[FocusParams]| t.iter().map(|a| a.spill).fold(0.0, f32::max);
+        let no_onset = feed(3.0, |i, m| {
+            if (60..63).contains(&i) {
+                m.accent[1] = 0.6;
+            }
+        });
+        assert!(
+            peak(&no_onset) < rest * 1.01,
+            "no swell without an onset: {}",
+            peak(&no_onset)
+        );
+        let late = feed(3.0, |i, m| {
+            if (60..63).contains(&i) {
+                m.accent[1] = 0.6;
+            }
+            m.onset_event = i == 90; // 0.5 s after the accent: too late to confirm it
+        });
+        assert!(
+            peak(&late) < rest * 1.01,
+            "a stale onset does not confirm: {}",
+            peak(&late)
+        );
+        let drop_no_onset = feed(5.0, |i, m| m.build = if i < 120 { 0.9 } else { 0.2 });
+        let rest_d = drop_no_onset[60].spill;
+        assert!(
+            peak(&drop_no_onset[130..]) < rest_d * 1.02,
+            "no drop without an onset"
+        );
+    }
+
+    /// While the tracker is seeding, accents are zero for the mapper: no swell, no twinkle, no spill attack.
+    #[test]
+    fn the_seed_window_holds_every_onset_visual_and_the_spill_only_releases() {
+        let t = feed(1.0, |i, m| {
+            m.seeding = i < 30;
+            m.agc = [1.0; mg_dsp::GROUPS];
+            m.accent = [0.9; mg_dsp::GROUPS];
+            m.onset_event = true;
+        });
+        assert!(
+            t[..30].iter().all(|a| a.twinkle == 0.0),
+            "no twinkle while seeding"
+        );
+        let start = t[0].spill;
+        assert!(
+            t[..30].iter().all(|a| a.spill <= start + 1e-4),
+            "spill never attacks while seeding"
+        );
+        assert!(
+            t[59].twinkle > 0.5 && t[59].spill > start + 0.05,
+            "everything is back after the seed window"
+        );
+    }
+
+    /// onset_density changes only how fast a swell dies away, never whether or how high it rises.
+    #[test]
+    fn onset_density_only_changes_the_decay() {
+        let run = |density: f32, accent: f32| {
+            feed(3.0, |i, m| {
+                m.onset_density = density;
+                if (60..63).contains(&i) {
+                    m.accent[1] = accent;
+                    m.onset_event = true;
+                }
+            })
+        };
+        let (slow, dense) = (run(0.0, 0.6), run(4.0, 0.6));
+        let (base_slow, base_dense) = (run(0.0, 0.0), run(4.0, 0.0));
+        let peak = |t: &[FocusParams]| t.iter().map(|a| a.spill).fold(0.0, f32::max);
+        let rest = base_slow[0].spill;
+        assert!(
+            (peak(&slow) - peak(&dense)).abs() < 0.01 * rest,
+            "same peak {} {}",
+            peak(&slow),
+            peak(&dense)
+        );
+        // the swell's own contribution (spill with the accent minus spill without it), 0.6 s after the accent
+        let tail = |t: &[FocusParams], b: &[FocusParams]| t[100].spill - b[100].spill;
+        assert!(
+            tail(&dense, &base_dense) < 0.7 * tail(&slow, &base_slow),
+            "dense rhythm decays faster: {} vs {}",
+            tail(&dense, &base_dense),
+            tail(&slow, &base_slow)
+        );
     }
 
     #[test]
