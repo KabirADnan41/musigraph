@@ -14,6 +14,7 @@ use crate::controls::{
     Availability, ButtonId, Click, ControlsUi, FrameInput, SEEK_STEP_LONG_S, SEEK_STEP_S, Toggles,
     key_seek_seconds, seek_seconds,
 };
+use crate::latency::LatencyHist;
 use crate::lyric_view::LyricSource;
 use crate::media_feed::MediaFeed;
 use crate::music_summary::MusicSummary;
@@ -379,6 +380,8 @@ struct Shared {
     onset_strength: f32,
     /// Latest music descriptors (plain Copy data, overwritten in place: no queue, no allocation).
     music: MusicFeatures,
+    /// When the oldest frame not yet consumed by the render loop was published (CPU latency histogram only).
+    published: Option<Instant>,
 }
 
 fn publish(sh: &Mutex<Shared>, tracker: &mut MusicTracker, f: &AudioFrame) {
@@ -387,6 +390,7 @@ fn publish(sh: &Mutex<Shared>, tracker: &mut MusicTracker, f: &AudioFrame) {
         s.frame = Some(*f);
         s.music = music;
         s.seq += 1;
+        s.published.get_or_insert_with(Instant::now);
         if f.onset_event {
             s.onsets += 1;
             s.onset_strength = s.onset_strength.max(f.onset);
@@ -472,6 +476,7 @@ struct App {
     skip_since: Option<Instant>,
     stale_ticks: u64,
     music_summary: MusicSummary,
+    latency: LatencyHist,
     timed_out: bool,
     result: Result<(), String>,
     exit_reason: &'static str,
@@ -860,15 +865,25 @@ impl App {
             s.advance(dt, &self.shared);
         }
         // Gather the newest analysis state (and onset events since the previous frame).
-        let (frame, seq, onsets, strength, music) = match self.shared.lock() {
+        let (frame, seq, onsets, strength, music, published) = match self.shared.lock() {
             Ok(mut s) => {
-                let r = (s.frame, s.seq, s.onsets, s.onset_strength, s.music);
+                let r = (
+                    s.frame,
+                    s.seq,
+                    s.onsets,
+                    s.onset_strength,
+                    s.music,
+                    s.published.take(),
+                );
                 s.onsets = 0;
                 s.onset_strength = 0.0;
                 r
             }
-            Err(_) => (None, 0, 0, 0.0, MusicFeatures::default()),
+            Err(_) => (None, 0, 0, 0.0, MusicFeatures::default(), None),
         };
+        if let Some(p) = published {
+            self.latency.record(now.saturating_duration_since(p));
+        }
         if seq != self.last_seq {
             self.last_seq = seq;
             self.last_change = now;
@@ -882,6 +897,8 @@ impl App {
             Source::Synth(_) => SceneMode::Synthetic,
         };
         let default_frame = AudioFrame::default();
+        // this frame's features first: the mapper's music layers must see the onset's own accent, not last frame's
+        self.mapper.observe_music(&music, fresh);
         let mut params = self.mapper.update(
             &Input {
                 frame: frame.as_ref().unwrap_or(&default_frame),
@@ -892,7 +909,6 @@ impl App {
             },
             dt as f32,
         );
-        self.mapper.observe_music(&music, fresh);
         if fresh {
             self.music_summary.add(self.mapper.music());
         }
@@ -1242,6 +1258,7 @@ pub fn run(opts: SceneOpts) -> i32 {
         skip_since: None,
         stale_ticks: 0,
         music_summary: MusicSummary::default(),
+        latency: LatencyHist::default(),
         timed_out: false,
         result: Ok(()),
         exit_reason: "event loop ended",
@@ -1287,6 +1304,7 @@ pub fn run(opts: SceneOpts) -> i32 {
         s.last().copied().unwrap_or(0.0)
     );
     println!("{}", app.music_summary.line());
+    println!("{}", app.latency.line());
     let reason = if app.result.is_err() {
         "error (see RESULT: FAILED below)"
     } else {

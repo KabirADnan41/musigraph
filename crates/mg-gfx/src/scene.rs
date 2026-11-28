@@ -12,7 +12,7 @@ use crate::fullscreen::FullscreenRenderer;
 pub const SLOTS: usize = 96;
 const VEC4S: usize = SLOTS / 4;
 /// Bytes of the packed uniform block (must equal the WGSL `U` struct size).
-pub const UNIFORM_BYTES: usize = 16 + 16 + 16 + 16 + 64 + 3 * VEC4S * 16 + 64 + 32;
+pub const UNIFORM_BYTES: usize = 16 + 16 + 16 + 16 + 64 + 3 * VEC4S * 16 + 64 + 32 + 48;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SceneMode {
@@ -22,6 +22,27 @@ pub enum SceneMode {
     Synthetic,
     /// No usable audio (capture failed or stale): dashed amber horizon line, no music activity.
     NoAudio,
+}
+
+/// Music-reactive layers of Spectrum and Aurora (the packed `ex6..ex8` block; every field 0 = the legacy look). All
+/// values are produced by detected features only (`scene_map::SpectrumMap`/`AuroraMap`); the shader just draws them.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct React {
+    /// Onset flash gain (0..0.6) of the bar-peak caps, per frequency class: bass, mid, treble. Bass also blooms the floor.
+    pub flash: [f32; 3],
+    /// Radius (screen heights, 0.15..0.45) of the two live rings; 0 = the legacy ring.
+    pub ring_size: [f32; 2],
+    /// Sustained, loudness-ceiled layers added to haze (mid body), tip glow / dust sparkle (treble), horizon swell (bass).
+    pub haze: f32,
+    pub glow: f32,
+    pub swell: f32,
+    /// Bar brightness lift (0..0.08) where the song-relative level is high; the bar HEIGHT is never touched.
+    pub bar_lift: f32,
+    /// Slow centroid tint: palette hue rotation (radians, +-10 degrees) and brightness offset (+-0.06).
+    pub hue: f32,
+    pub bright: f32,
+    /// Aurora ribbon shimmer (0..1) from the short mid band.
+    pub shimmer: f32,
 }
 
 /// Scene-transition look (all zero = the scene exactly as drawn without a transition). Veils run 0 visible .. 1
@@ -73,6 +94,8 @@ pub struct SceneParams {
     pub bars: [f32; SLOTS],
     pub peaks: [f32; SLOTS],
     pub bright: [f32; SLOTS],
+    /// Spectrum / Aurora music layers (ex6..ex8); all zero = the legacy look.
+    pub react: React,
 }
 
 impl Default for SceneParams {
@@ -106,6 +129,7 @@ impl Default for SceneParams {
             bars: [0.0; SLOTS],
             peaks: [0.0; SLOTS],
             bright: [0.0; SLOTS],
+            react: React::default(),
         }
     }
 }
@@ -166,6 +190,14 @@ impl SceneParams {
         );
         put(&mut o, &self.orb_flow);
         put(&mut o, &self.orb_band);
+        // ex6..ex8: music layers (Spectrum cap flash + ring sizes, sustained layers, tint, Aurora shimmer)
+        let r = &self.react;
+        put(
+            &mut o,
+            &[r.flash[0], r.flash[1], r.flash[2], r.ring_size[0]],
+        );
+        put(&mut o, &[r.ring_size[1], r.haze, r.glow, r.swell]);
+        put(&mut o, &[r.bar_lift, r.hue, r.bright, r.shimmer]);
         debug_assert_eq!(o.len(), UNIFORM_BYTES);
         o
     }
@@ -973,7 +1005,7 @@ mod tests {
         p.dust = 0.25;
         let b = p.pack((1280, 720));
         assert_eq!(b.len(), UNIFORM_BYTES);
-        assert_eq!(UNIFORM_BYTES, 1376);
+        assert_eq!(UNIFORM_BYTES, 1424);
         assert_eq!(f32_at(&b, 0), 1280.0);
         assert_eq!(f32_at(&b, 16), 0.7); // glow
         assert_eq!(f32_at(&b, 44), 0.0); // mode live
@@ -998,8 +1030,29 @@ mod tests {
         };
         let b = q.pack((1, 1));
         assert_eq!((f32_at(&b, 1344), f32_at(&b, 1356)), (1.0, 4.0)); // ex4
-        assert_eq!((f32_at(&b, 1360), f32_at(&b, 1372)), (5.0, 8.0)); // ex5, last float
-        assert_eq!(b.len(), 1376);
+        assert_eq!((f32_at(&b, 1360), f32_at(&b, 1372)), (5.0, 8.0)); // ex5
+        assert_eq!(b.len(), 1424);
+        // ex6..ex8 (bytes 1376..1424): music layers
+        let r = SceneParams {
+            react: React {
+                flash: [1.0, 2.0, 3.0],
+                ring_size: [4.0, 5.0],
+                haze: 6.0,
+                glow: 7.0,
+                swell: 8.0,
+                bar_lift: 9.0,
+                hue: 10.0,
+                bright: 11.0,
+                shimmer: 12.0,
+            },
+            ..Default::default()
+        };
+        let b = r.pack((1, 1));
+        let at = |i: usize| f32_at(&b, 1376 + 4 * i);
+        assert_eq!([at(0), at(1), at(2), at(3)], [1.0, 2.0, 3.0, 4.0]); // ex6: flash b/m/t, ring 0 size
+        assert_eq!([at(4), at(5), at(6), at(7)], [5.0, 6.0, 7.0, 8.0]); // ex7: ring 1 size, haze, glow, swell
+        assert_eq!([at(8), at(9), at(10), at(11)], [9.0, 10.0, 11.0, 12.0]); // ex8: lift, hue, bright, shimmer
+        assert_eq!(b.len(), UNIFORM_BYTES);
     }
 
     fn light(left: [f32; 3], right: [f32; 3]) -> ArtLight {

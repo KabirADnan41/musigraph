@@ -43,12 +43,17 @@ fn spectrum(x: f32, d: f32, glow: f32) -> vec3<f32> {
         let h = bar_h(idx) * HMAX;
         let inside = step(0.0, d) * (1.0 - smoothstep(h - 0.0025, h + 0.0025, d));
         let tip = smoothstep(0.62, 1.0, d / max(h, 0.002));
-        let b = mix(0.55, 1.0, bar_b(idx));
+        let b = mix(0.55, 1.0, bar_b(idx)) * (1.0 + u.ex8.x);   // + the music lift (<= 8 %); the bar HEIGHT is never touched
         let fpos = abs(f - f32(SLOTS) * 0.5) / (f32(SLOTS) * 0.5);
         col += mix(u.pal1.rgb, u.pal2.rgb, clamp(tip + 0.45 * fpos, 0.0, 1.0)) * b * 0.95 * mask_x * inside * smoothstep(0.0015, 0.01, h);
         let ph = peak_h(idx) * HMAX;
         let cap = 1.0 - smoothstep(0.0012, 0.0035, abs(d - ph));
-        col += u.pal2.rgb * cap * mask_x * 0.8 * smoothstep(0.01, 0.05, ph);
+        // onset flash (ex6, only after a detected onset): bass flashes the caps near the centre, mid in between, treble the tips
+        let wb = 1.0 - smoothstep(0.10, 0.45, fpos);
+        let wt = smoothstep(0.45, 0.80, fpos);
+        let flash = u.ex6.x * wb + u.ex6.y * max(1.0 - wb - wt, 0.0) + u.ex6.z * wt;
+        let halo = exp(-abs(d - ph) * 70.0) * smoothstep(0.01, 0.05, ph) * mask_x;
+        col += u.pal2.rgb * (cap * 0.8 * (1.0 + 3.0 * flash) + 0.9 * flash * halo) * smoothstep(0.01, 0.05, ph);
     }
     return col;
 }
@@ -75,10 +80,10 @@ fn fs(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     let aspect = u.res.x / u.res.y;
     var p = frag.xy / u.res;                       // 0..1, y down
     let t = u.time;
-    let glow = u.a.x;
-    let haze = u.a.y;
+    let glow = u.a.x + u.ex7.z;                    // + the music layers (ex7): treble tip glow, mid body, bass swell
+    let haze = u.a.y + u.ex7.y;
     let warp = u.a.z;
-    let swell = u.a.w;
+    let swell = u.a.w + u.ex7.w;
     let scroll = vec2<f32>(u.b.y, u.b.z);
     let mode = u.b.w;
 
@@ -125,12 +130,22 @@ fn fs(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         // expanding elliptical rings on the water plane (impulses affect geometry/glow only, never colour)
         let qd = vec2<f32>((p.x - 0.5) * aspect, dr * aspect * 2.4);
         let r = length(qd);
-        let r1 = u.c.x * 0.55;
-        let r2 = u.c.z * 0.55;
-        let ring1 = exp(-sq((r - r1) / 0.035)) * u.c.y * exp(-u.c.x / 0.8);
-        let ring2 = exp(-sq((r - r2) / 0.035)) * u.c.w * exp(-u.c.z / 0.8);
+        // onset rings: with a music ring size (ex6.w / ex7.x, screen heights) the ring grows to that radius over its 0.7 s life;
+        // size 0 = the legacy ring
+        let s1 = u.ex6.w;
+        let s2 = u.ex7.x;
+        let r1 = select(u.c.x * 0.55, s1 * (1.0 - sq(1.0 - clamp(u.c.x / 0.7, 0.0, 1.0))), s1 > 0.0);
+        let r2 = select(u.c.z * 0.55, s2 * (1.0 - sq(1.0 - clamp(u.c.z / 0.7, 0.0, 1.0))), s2 > 0.0);
+        let life1 = select(1.0, 1.0 - smoothstep(0.4, 0.7, u.c.x), s1 > 0.0);
+        let life2 = select(1.0, 1.0 - smoothstep(0.4, 0.7, u.c.z), s2 > 0.0);
+        let ring1 = exp(-sq((r - r1) / 0.035)) * u.c.y * exp(-u.c.x / 0.8) * life1;
+        let ring2 = exp(-sq((r - r2) / 0.035)) * u.c.w * exp(-u.c.z / 0.8) * life2;
         col += u.pal2.rgb * (ring1 + ring2) * 1.0 * smoothstep(0.0, 0.02, dr) * keep_geom();
+        // bass onset bloom: a soft glow over the bottom 15 % of the screen, widest at the bass centre (ex6.x, only after a bass onset)
+        col += u.pal1.rgb * u.ex6.x * smoothstep(0.85, 1.0, p.y) * exp(-sq((p.x - 0.5) / 0.30)) * 0.9 * keep_geom();
     }
+
+    col = tint_rgb(col);                              // slow centroid tint (ex8.yz), identity at 0
 
     // ---- vignette, mode markers, tone map -------------------------------------------------------
     let vc = (frag.xy / u.res - 0.5) * vec2<f32>(1.0, 1.1);

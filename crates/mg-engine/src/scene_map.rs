@@ -35,6 +35,9 @@ pub struct MapTuning {
     pub ring_amp: f32,
     /// A frame older than this (no new sequence number) is treated as absent audio.
     pub stale_after_s: f32,
+    /// Strength of the music-reactive Spectrum / Aurora layers, 0..1 (Opus decision: default 1; owner placeholder Q-013).
+    /// 0 reproduces the pre-reactivity output byte for byte. A reversible test / debug knob, not a user setting.
+    pub music_mix: f32,
 }
 
 impl Default for MapTuning {
@@ -53,6 +56,7 @@ impl Default for MapTuning {
             ring_min_gap_s: 0.12,
             ring_amp: 0.15,
             stale_after_s: 0.25,
+            music_mix: 1.0,
         }
     }
 }
@@ -97,6 +101,8 @@ pub struct SceneMapper {
     orb_rot: f32,
     orb_az: [f32; 2],
     focus: FocusMap,
+    spectrum: SpectrumMap,
+    aurora: AuroraMap,
     onset_count: u32,
     /// Latest music descriptors, rest values while audio is stale/absent. CPU-side only; never packed.
     music: MusicFeatures,
@@ -577,10 +583,12 @@ struct FocusMap {
     flow_v: f32,
     warp: f32,
     hue: f32,
-    swell: Smoother,
+    swell: f32,
     swell_hold: f32,
     swell_wait: f32,
-    drop: Smoother,
+    /// Seconds since the last detected onset: it CONFIRMS a swell or drop that is already rising, never starts one.
+    onset_age: f32,
+    drop: f32,
     drop_hold: f32,
     drop_wait: f32,
     twinkle: Smoother,
@@ -614,10 +622,11 @@ impl FocusMap {
             flow_v: FOCUS_FLOW_FLOOR,
             warp: 3.0,
             hue: 0.0,
-            swell: Smoother::new(80.0, 600.0),
+            swell: 0.0,
             swell_hold: 0.0,
             swell_wait: 0.0,
-            drop: Smoother::new(120.0, 900.0),
+            onset_age: 10.0,
+            drop: 0.0,
             drop_hold: 0.0,
             drop_wait: 0.0,
             twinkle: Smoother::new(25.0, 300.0),
@@ -631,9 +640,12 @@ impl FocusMap {
     }
 
     /// Fills the music fields of `FocusParams` (geometry, weights, text pocket and bar belong to the runner).
-    fn update(&mut self, m: &MusicFeatures, silent: bool, dt: f32) -> FocusParams {
+    /// `onset`: a detected onset happened this tick (the mapper's own count, not only the last analysis frame).
+    fn update(&mut self, m: &MusicFeatures, silent: bool, onset: bool, dt: f32) -> FocusParams {
         let c = |v: f32| fin(v).clamp(0.0, 1.0);
         let at = |a: &[f32; mg_dsp::GROUPS], i: usize| c(a[i]);
+        // the tracker's seed window: its accents carry no information yet, so they are zero here
+        let acc = |i: usize| if m.seeding { 0.0 } else { at(&m.accent, i) };
         let ease = |y: &mut f32, x: f32, tau: f32| *y = ema(*y, x, dt, tau);
         let (calm, build, level) = (c(m.calm), c(m.build), c(m.level));
         // I = (0.62 + 0.30 max(agc0, agc1)) x ceiling, attack 80 ms / release 900 ms; silence -> 0.50
@@ -643,18 +655,38 @@ impl FocusMap {
         } else {
             (0.62 + 0.30 * at(&m.agc, 0).max(at(&m.agc, 1))) * ceiling
         };
-        let base = self.spill.step(i_t, dt);
-        // swell: bass accent above 0.25 -> +10 % (tau 600 ms, refractory 250 ms)
+        // while seeding the spill may only release, never attack (no flash on a restart)
+        let base = self.spill.step(
+            if m.seeding {
+                i_t.min(self.spill.value())
+            } else {
+                i_t
+            },
+            dt,
+        );
+        self.onset_age = if onset && !silent {
+            0.0
+        } else {
+            (self.onset_age + dt).min(10.0)
+        };
+        // onset_density only changes how fast a swell / drop dies away (dense rhythm: down to 0.6x tau)
+        let decay = 1.0 - 0.4 * (fin(m.onset_density) / 4.0).clamp(0.0, 1.0);
+        // swell: bass accent above 0.25 CONFIRMED by a detected onset within 0.15 s -> +10 % (tau 600 ms, refractory 250 ms)
         self.swell_wait = (self.swell_wait - dt).max(0.0);
         self.swell_hold = (self.swell_hold - dt).max(0.0);
-        if !silent && !self.reduced && at(&m.accent, 1) > 0.25 && self.swell_wait == 0.0 {
+        if !silent
+            && !self.reduced
+            && acc(1) > 0.25
+            && self.onset_age < 0.15
+            && self.swell_wait == 0.0
+        {
             self.swell_wait = FOCUS_SWELL_REFRACTORY_S;
             self.swell_hold = 0.12;
         }
-        let swell = self
-            .swell
-            .step(if self.swell_hold > 0.0 { 1.0 } else { 0.0 }, dt);
-        // drop: the build level falls by 0.4 within one second -> +15 % over 900 ms
+        let swell_t = if self.swell_hold > 0.0 { 1.0 } else { 0.0 };
+        ar(&mut self.swell, swell_t, dt, 0.08, 0.6 * decay);
+        let swell = self.swell;
+        // drop: the build level falls by 0.4 within one second AND an onset came within that second -> +15 % over 900 ms
         self.build_tick += dt;
         if self.build_tick >= 0.1 {
             self.build_tick = 0.0;
@@ -664,13 +696,18 @@ impl FocusMap {
         let peak = self.build_ring.iter().copied().fold(0.0, f32::max);
         self.drop_wait = (self.drop_wait - dt).max(0.0);
         self.drop_hold = (self.drop_hold - dt).max(0.0);
-        if !silent && !self.reduced && peak - build >= 0.4 && self.drop_wait == 0.0 {
+        if !silent
+            && !self.reduced
+            && peak - build >= 0.4
+            && self.onset_age < 1.0
+            && self.drop_wait == 0.0
+        {
             self.drop_wait = FOCUS_DROP_REFRACTORY_S;
             self.drop_hold = 0.2;
         }
-        let drop = self
-            .drop
-            .step(if self.drop_hold > 0.0 { 1.0 } else { 0.0 }, dt);
+        let drop_t = if self.drop_hold > 0.0 { 1.0 } else { 0.0 };
+        ar(&mut self.drop, drop_t, dt, 0.12, 0.9 * decay);
+        let drop = self.drop;
         // k = 1 + 0.04 long1 (tau 8 s); flow v = (0.015 + 0.05 agc3)(1 - 0.6 calm) (tau 1.2 s); W = 3 + 1.5 build (tau 4 s)
         ease(&mut self.radius, 1.0 + 0.04 * at(&m.long, 1), 8.0);
         let v_t = if silent {
@@ -695,7 +732,7 @@ impl FocusMap {
         let tw_t = if silent || self.reduced {
             0.0
         } else {
-            (at(&m.accent, 5) / 0.3).clamp(0.0, 1.0)
+            (acc(5) / 0.3).clamp(0.0, 1.0)
         };
         let tw = self.twinkle.step(tw_t, dt).clamp(0.0, 1.0);
         let v = if self.reduced {
@@ -713,6 +750,398 @@ impl FocusMap {
             twinkle: tw,
             hue: self.hue,
             ..FocusParams::default()
+        }
+    }
+}
+
+// ---- music reactivity for Spectrum and Aurora (design: temp\music-reactivity-plan.md + Opus decisions) --------
+//
+// HARD RULE: every value below is a pure function of (MusicFeatures, the frame's `group_fast`, dt, the previous
+// smoother state). No wall clock, no randomness, no tick counter in any amplitude or event path. Transient
+// visuals (flash, rings, front jump) are created ONLY inside the `if let Some(strength) = event` branch, and
+// `event` is the mapper's own onset spawn (a detected onset past the 0.12 s refractory). Sustained layers come
+// from level / agc / calm / build only. Nothing here claims BPM, genre, mood or sections.
+// Every constant is a PROVISIONAL engineering default for real-music tuning (Interactive Session 3).
+
+/// DEVIATION from the Opus decision (gamma 0.8): `MusicFeatures::level` saturates at -10 dBFS, so with 0.8 the measured
+/// -6 / -30 dBFS ratio is 1.92 and the required >= 2x fails; 0.9 gives about 2.1x. Provisional, tune on real music.
+const LEVEL_GAMMA: f32 = 0.9;
+
+/// Absolute loudness ceiling 0..1: smoothstep over -50..-6 dBFS of the feature's level (-50 + 40 x level), gamma
+/// `LEVEL_GAMMA`. AGC (song-relative) never lifts a quiet song above this ceiling.
+fn level_ceil(level: f32) -> f32 {
+    let db = -50.0 + 40.0 * fin(level).clamp(0.0, 1.0);
+    smoothstep(-50.0, -6.0, db).powf(LEVEL_GAMMA)
+}
+
+/// Environment layer target: `ceil x (0.55 + 0.45 x agc^1.2)`.
+fn env_target(ceil: f32, agc: f32) -> f32 {
+    ceil * (0.55 + 0.45 * fin(agc).clamp(0.0, 1.0).powf(1.2))
+}
+
+/// Asymmetric one-pole: `attack` seconds when rising, `release` seconds when falling (alpha = 1 - exp(-dt/tau)).
+fn ar(y: &mut f32, x: f32, dt: f32, attack: f32, release: f32) {
+    *y = ema(*y, x, dt, if x > *y { attack } else { release });
+}
+
+/// The frame's fast and medium group levels. The onset's own rise is `fast - medium` (a sustained band has none).
+#[derive(Clone, Copy)]
+struct Groups {
+    fast: [f32; mg_dsp::GROUPS],
+    medium: [f32; mg_dsp::GROUPS],
+}
+
+impl From<&[f32; mg_dsp::GROUPS]> for Groups {
+    /// Fast levels only (no sustained part known): every level counts as rise.
+    fn from(fast: &[f32; mg_dsp::GROUPS]) -> Self {
+        Self {
+            fast: *fast,
+            medium: [0.0; mg_dsp::GROUPS],
+        }
+    }
+}
+
+impl From<(&[f32; mg_dsp::GROUPS], &[f32; mg_dsp::GROUPS])> for Groups {
+    fn from((fast, medium): (&[f32; mg_dsp::GROUPS], &[f32; mg_dsp::GROUPS])) -> Self {
+        Self {
+            fast: *fast,
+            medium: *medium,
+        }
+    }
+}
+
+/// Frequency class of an onset by its OWN rise: per group max(fast - medium, 0), so a loud SUSTAINED bass cannot make
+/// every snare or hat read as bass (the AGC'd accents cannot be compared across groups: a quiet group's accent is as
+/// large as a loud one's). 0 bass (groups 0-1), 1 mid (2-3), 2 treble (4-5). With no rise at all the absolute fast
+/// levels decide.
+fn event_class(g: &Groups) -> usize {
+    let pick = |score: &dyn Fn(usize) -> f32| {
+        let m2 = |a: usize, b: usize| score(a).max(score(b));
+        let (b, m, t) = (m2(0, 1), m2(2, 3), m2(4, 5));
+        (
+            if b >= m && b >= t {
+                0
+            } else if m >= t {
+                1
+            } else {
+                2
+            },
+            b.max(m).max(t),
+        )
+    };
+    let (class, rise) = pick(&|i| (fin(g.fast[i]) - fin(g.medium[i])).max(0.0));
+    if rise > 0.02 {
+        class
+    } else {
+        pick(&|i| fin(g.fast[i])).0
+    }
+}
+
+/// Onset pulse: 15 ms linear attack to the peak, then exponential decay (tau 180 ms). Only `fire` starts one.
+#[derive(Clone, Copy, Default)]
+struct Pulse {
+    v: f32,
+    peak: f32,
+    rising: bool,
+}
+
+const PULSE_ATTACK_S: f32 = 0.015;
+const PULSE_TAU_S: f32 = 0.18;
+
+impl Pulse {
+    fn fire(&mut self, gain: f32) {
+        self.peak = self.v.max(gain);
+        self.rising = gain > self.v;
+    }
+
+    fn step(&mut self, dt: f32) -> f32 {
+        if self.rising {
+            self.v = (self.v + self.peak / PULSE_ATTACK_S * dt).min(self.peak);
+            self.rising = self.v < self.peak;
+        } else {
+            self.v *= (-dt / PULSE_TAU_S).exp();
+            if self.v < 1e-4 {
+                self.v = 0.0;
+            }
+        }
+        self.v
+    }
+}
+
+/// Silence and recovery: after silence the attacks are 3x slower for 0.5 s and blend linearly back over the next
+/// 1 s, and the first onset after silence is allowed at half gain (no flash on resume).
+#[derive(Clone, Copy)]
+struct Resume {
+    since: f32,
+    first_onset: bool,
+}
+
+impl Resume {
+    fn new() -> Self {
+        Self {
+            since: 0.0,
+            first_onset: true,
+        }
+    }
+
+    /// Attack time-constant multiplier for this tick.
+    fn step(&mut self, silent: bool, dt: f32) -> f32 {
+        if silent {
+            *self = Self::new();
+        } else {
+            self.since += dt;
+        }
+        match self.since {
+            s if s < 0.5 => 3.0,
+            s if s < 1.5 => 3.0 - 2.0 * (s - 0.5),
+            _ => 1.0,
+        }
+    }
+}
+
+/// Slow centroid tint shared by Spectrum and Aurora: hue +-10 degrees and brightness +-6 % from the spectral
+/// centroid, tau 20 s with a hard slew limit of 1 degree per second. Never on the onset path.
+#[derive(Clone, Copy, Default)]
+struct Tint {
+    hue: f32,
+}
+
+const TINT_HUE_MAX: f32 = 10.0 * std::f32::consts::PI / 180.0;
+const TINT_BRIGHT_MAX: f32 = 0.06;
+const TINT_SLEW: f32 = std::f32::consts::PI / 180.0;
+
+impl Tint {
+    /// Returns (hue radians, brightness offset).
+    fn step(&mut self, centroid: f32, silent: bool, dt: f32) -> (f32, f32) {
+        let target = if silent {
+            0.0
+        } else {
+            (fin(centroid).clamp(0.0, 1.0) - 0.5) * 2.0 * TINT_HUE_MAX
+        };
+        let want = ema(self.hue, target, dt, 20.0);
+        let lim = TINT_SLEW * dt;
+        self.hue += (want - self.hue).clamp(-lim, lim);
+        (self.hue, TINT_BRIGHT_MAX * self.hue / TINT_HUE_MAX)
+    }
+}
+
+/// What the Spectrum mapping produces for one tick: the shader layers plus a CPU-side motion scale.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SpectrumOut {
+    pub layers: mg_gfx::scene::React,
+    /// Multiplier (0.6..1) on motion speed, warp and dust rate: calm slows motion, never amplitude.
+    pub motion: f32,
+}
+
+/// Spectrum identity = rhythm: bars stay driven by the raw bands (never touched here); music adds sustained
+/// environment layers (bass swell / mid body / treble tip glow, loudness-ceiled) and transient layers (cap flash,
+/// floor bloom, ring size) that exist only on a detected onset. Frequency identity: bass -> swell, ring size and
+/// floor bloom, mid -> haze and body brightness, treble -> tip glow, dust sparkle and cap tips.
+struct SpectrumMap {
+    bass: f32,
+    mid: f32,
+    treble: f32,
+    sustained: f32,
+    build: f32,
+    motion: f32,
+    flash: [Pulse; 3],
+    ring_size: [f32; 2],
+    resume: Resume,
+    /// Seconds until the next cap flash / floor bloom may start (<= 1 per 0.34 s; rings keep the 0.12 s refractory).
+    flash_wait: f32,
+    /// Reduced motion: no flash, no bloom (sustained layers stay).
+    reduced: bool,
+    tint: Tint,
+}
+
+impl SpectrumMap {
+    fn new() -> Self {
+        Self {
+            bass: 0.0,
+            mid: 0.0,
+            treble: 0.0,
+            sustained: 0.0,
+            build: 0.0,
+            motion: 0.6,
+            flash: [Pulse::default(); 3],
+            ring_size: [0.0; 2],
+            resume: Resume::new(),
+            flash_wait: 0.0,
+            reduced: false,
+            tint: Tint::default(),
+        }
+    }
+
+    /// `grp` = the frame's `group_fast`; `event` = Some(onset strength 0..1) exactly when a ring spawns now.
+    fn update(
+        &mut self,
+        m: &MusicFeatures,
+        grp: impl Into<Groups>,
+        silent: bool,
+        event: Option<f32>,
+        dt: f32,
+    ) -> SpectrumOut {
+        let grp: Groups = grp.into();
+        let c = |v: f32| fin(v).clamp(0.0, 1.0);
+        let k = self.resume.step(silent, dt);
+        let ceil = level_ceil(m.level);
+        let agc = |a: usize, b: usize| c(m.agc[a]).max(c(m.agc[b]));
+        let tgt = |g: f32| if silent { 0.0 } else { env_target(ceil, g) };
+        ar(&mut self.bass, tgt(agc(0, 1)), dt, 0.04 * k, 0.45);
+        ar(&mut self.mid, tgt(agc(2, 3)), dt, 0.12 * k, 0.9);
+        ar(&mut self.treble, tgt(agc(4, 5)), dt, 0.02 * k, 0.25);
+        ar(
+            &mut self.sustained,
+            if silent { 0.0 } else { ceil },
+            dt,
+            0.3 * k,
+            1.5,
+        );
+        ar(
+            &mut self.build,
+            if silent { 0.0 } else { c(m.build) },
+            dt,
+            4.0,
+            6.0,
+        );
+        ar(
+            &mut self.motion,
+            1.0 - 0.4 * if silent { 1.0 } else { c(m.calm) },
+            dt,
+            1.2,
+            1.2,
+        );
+        self.flash_wait = (self.flash_wait - dt).max(0.0);
+        // transient layers: ONLY inside the onset branch (not during the tracker's seed window, not in silence)
+        if let Some(strength) = event {
+            if silent || m.seeding {
+                // the ring still spawns (the mapper's legacy ring) but carries no music size and no flash
+                self.ring_size = [0.0, self.ring_size[0]];
+            } else {
+                let class = event_class(&grp);
+                let (a, b) = [(0, 1), (2, 3), (4, 5)][class];
+                let accent = c(m.accent[a]).max(c(m.accent[b]));
+                let gain = (0.6 * c(strength) * ceil).clamp(0.0, 0.6)
+                    * if self.resume.first_onset { 0.5 } else { 1.0 };
+                if self.flash_wait <= 0.0 && !self.reduced {
+                    self.flash[class].fire(gain);
+                    self.flash_wait = FLASH_MIN_GAP_S;
+                    self.resume.first_onset = false;
+                }
+                self.ring_size = [
+                    0.15 + 0.30 * (accent / 0.35).clamp(0.0, 1.0),
+                    self.ring_size[0],
+                ];
+            }
+        }
+        let flash = [0, 1, 2].map(|i| self.flash[i].step(dt));
+        // after the loudness ceiling: build lifts glow/haze by up to 15 %
+        let lift = 1.0 + 0.15 * self.build;
+        let (hue, bright) = self.tint.step(m.centroid, silent, dt);
+        let lead = (0..mg_dsp::GROUPS).map(|g| c(m.agc[g])).fold(0.0, f32::max);
+        SpectrumOut {
+            layers: mg_gfx::scene::React {
+                flash,
+                ring_size: self.ring_size,
+                haze: (0.25 * (0.5 * self.mid + 0.5 * self.sustained) * lift).min(1.0),
+                glow: (0.20 * self.treble * lift).min(1.0),
+                swell: (0.20 * self.bass).min(1.0),
+                bar_lift: 0.08 * self.sustained * smoothstep(0.6, 1.0, lead),
+                hue,
+                bright,
+                shimmer: 0.0,
+            },
+            motion: self.motion,
+        }
+    }
+}
+
+/// What the Aurora mapping produces for one tick.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AuroraOut {
+    /// Ribbon phase advance (cycles/s) before the per-ribbon factor: level x calm.
+    pub rate: f32,
+    /// Ribbon shimmer 0..1 (short mid band x loudness ceiling).
+    pub shimmer: f32,
+    /// Onset-front origin 0..1: only a BASS onset moves it (one jump of at most 0.08, eased over about 0.3 s).
+    pub front_x0: f32,
+}
+
+/// Aurora identity = harmony / sustain: flow speed from level x calm, shimmer from the short mid band, hue from
+/// the centroid (shared tint); no flash, no rings. Experimental scene: deliberately small.
+struct AuroraMap {
+    flow: f32,
+    shimmer: f32,
+    /// Unwrapped front position (jumps by 0.08 per bass onset) and its eased value.
+    front: f32,
+    front_eased: f32,
+    resume: Resume,
+    /// Reduced motion: no shimmer.
+    reduced: bool,
+}
+
+const FLASH_MIN_GAP_S: f32 = 0.34;
+const AURORA_FRONT_JUMP: f32 = 0.08;
+const AURORA_FRONT_TAU_S: f32 = 0.1;
+
+/// Triangle fold of an unwrapped position into 0.15..0.85 with slope 1 (a 0.08 step moves the front by 0.08).
+fn fold_front(p: f32) -> f32 {
+    let u = (p / 0.7).rem_euclid(2.0);
+    0.15 + 0.7 * if u < 1.0 { u } else { 2.0 - u }
+}
+
+impl AuroraMap {
+    fn new() -> Self {
+        Self {
+            flow: 0.0,
+            shimmer: 0.0,
+            front: 0.35, // folds to the legacy default 0.5
+            front_eased: 0.35,
+            resume: Resume::new(),
+            reduced: false,
+        }
+    }
+
+    fn update(
+        &mut self,
+        m: &MusicFeatures,
+        grp: impl Into<Groups>,
+        silent: bool,
+        event: Option<f32>,
+        dt: f32,
+    ) -> AuroraOut {
+        let grp: Groups = grp.into();
+        let c = |v: f32| fin(v).clamp(0.0, 1.0);
+        let k = self.resume.step(silent, dt);
+        let ceil = level_ceil(m.level);
+        ar(
+            &mut self.flow,
+            if silent { 0.0 } else { ceil },
+            dt,
+            0.3 * k,
+            1.5,
+        );
+        let mid = c(m.agc[2]).max(c(m.agc[3]));
+        ar(
+            &mut self.shimmer,
+            if silent { 0.0 } else { ceil * mid },
+            dt,
+            0.12 * k,
+            0.9,
+        );
+        if event.is_some() && !silent && !m.seeding && event_class(&grp) == 0 {
+            self.front += AURORA_FRONT_JUMP;
+        }
+        self.front_eased = ema(self.front_eased, self.front, dt, AURORA_FRONT_TAU_S);
+        let calm = if silent { 1.0 } else { c(m.calm) };
+        AuroraOut {
+            rate: (0.04 + 0.20 * self.flow) * (1.0 - 0.4 * calm),
+            shimmer: if self.reduced {
+                0.0
+            } else {
+                self.shimmer.min(1.0)
+            },
+            front_x0: fold_front(self.front_eased),
         }
     }
 }
@@ -753,6 +1182,8 @@ impl SceneMapper {
             orb_rot: 0.0,
             orb_az: [0.5; 2],
             focus: FocusMap::new(),
+            spectrum: SpectrumMap::new(),
+            aurora: AuroraMap::new(),
             onset_count: 0,
             slot_map,
             music: MusicFeatures::default(),
@@ -773,6 +1204,8 @@ impl SceneMapper {
     /// Reduced motion for Album Focus: haze flow x0.3, no swells, drops or dust twinkle.
     pub fn set_reduced_motion(&mut self, on: bool) {
         self.focus.reduced = on;
+        self.spectrum.reduced = on;
+        self.aurora.reduced = on;
     }
 
     /// Advances the scene by `dt` seconds (clamped to 0..0.25) and returns the parameters to draw.
@@ -848,6 +1281,42 @@ impl SceneMapper {
             *b = fin(f.group_medium[self.slot_map[i].1]).clamp(0.0, 1.0);
         }
 
+        // ---- fast: onset impulses (real onsets only; refractory; capped) -------------------------
+        // `event` is Some(strength) exactly when a ring spawns now: the only door to every music transient below.
+        for r in &mut self.rings {
+            r[0] = (r[0] + dt).min(100.0);
+        }
+        self.since_onset += dt;
+        let mut event = None;
+        if live && !silent && input.onsets > 0 && self.since_onset >= self.tune.ring_min_gap_s {
+            self.since_onset = 0.0;
+            self.onset_count = self.onset_count.wrapping_add(1);
+            self.rings[1] = self.rings[0];
+            self.orb_az[1] = self.orb_az[0];
+            self.orb_az[0] = (self.onset_count as f32 * 0.618_034).fract();
+            let amp = self.tune.ring_amp * fin(input.onset_strength).clamp(0.0, 1.0);
+            self.rings[0] = [0.0, amp.min(0.25)];
+            event = Some(fin(input.onset_strength).clamp(0.0, 1.0));
+        }
+        // Spectrum / Aurora music layers (pure maps of detected features). music_mix 0 = the legacy look, byte for byte.
+        let mm = fin(self.tune.music_mix).clamp(0.0, 1.0);
+        let sp = self.spectrum.update(
+            &self.music,
+            (&f.group_fast, &f.group_medium),
+            silent,
+            event,
+            dt,
+        );
+        let au = self.aurora.update(
+            &self.music,
+            (&f.group_fast, &f.group_medium),
+            silent,
+            event,
+            dt,
+        );
+        let scale = |v: f32| if mm > 0.0 { v * mm } else { 0.0 };
+        let motion = 1.0 + (sp.motion - 1.0) * mm;
+
         // ---- medium: environment ---------------------------------------------------------------
         let gm = |g: usize| fin(f.group_medium[g]).clamp(0.0, 1.0);
         let gs = |g: usize| fin(f.group_slow[g]).clamp(0.0, 1.0);
@@ -875,16 +1344,18 @@ impl SceneMapper {
         let tilt_t = ((bass - treble) / (bass + treble + 0.05)).clamp(-1.0, 1.0);
         self.tilt += (tilt_t - self.tilt) * (1.0 - (-dt / 4.0).exp());
         let tilt = self.tilt;
-        let warp = 0.15 + 0.35 * s;
+        let warp = (0.15 + 0.35 * s) * motion;
         let speed = 0.4 + 0.8 * s;
         self.scroll[0] += 0.02 * speed * dt;
         self.scroll[1] += 0.012 * speed * dt;
         // dust falls (0.015 + 0.04 s) screen heights per second = that many / 0.022 cells; one phase unit = 128 cells
-        self.dust = (self.dust + (0.015 + 0.04 * s) / 0.022 * dt / 128.0).fract();
+        self.dust = (self.dust + (0.015 + 0.04 * s) / 0.022 * dt * motion / 128.0).fract();
         // Aurora: ribbon phases advance faster with intensity; band levels bass -> treble.
         const PHASE_WRAP: f32 = 64.0;
         for (i, ph) in self.aurora_ph.iter_mut().enumerate() {
-            *ph = (*ph + dt * (0.04 + 0.20 * s) * (1.0 + 0.15 * i as f32)) % PHASE_WRAP;
+            let legacy = 0.04 + 0.20 * s;
+            let rate = legacy + (au.rate - legacy) * mm; // Aurora flow: level x calm (music_mix 0 = the legacy rate)
+            *ph = (*ph + dt * rate * (1.0 + 0.15 * i as f32)) % PHASE_WRAP;
         }
         let mut aurora_band = [0.0f32; 4];
         let mut count = [0u32; 4];
@@ -936,20 +1407,6 @@ impl SceneMapper {
             [0, 1, 2].map(|i| 0.5 * (body[i] + accent[i])),
         ];
 
-        // ---- fast: onset impulses (real onsets only; refractory; capped) -------------------------
-        for r in &mut self.rings {
-            r[0] = (r[0] + dt).min(100.0);
-        }
-        self.since_onset += dt;
-        if live && !silent && input.onsets > 0 && self.since_onset >= self.tune.ring_min_gap_s {
-            self.since_onset = 0.0;
-            self.onset_count = self.onset_count.wrapping_add(1);
-            self.rings[1] = self.rings[0];
-            self.orb_az[1] = self.orb_az[0];
-            self.orb_az[0] = (self.onset_count as f32 * 0.618_034).fract();
-            let amp = self.tune.ring_amp * fin(input.onset_strength).clamp(0.0, 1.0);
-            self.rings[0] = [0.0, amp.min(0.25)];
-        }
         // Fluid: its own block (never packed into the shared uniform); uses last frame's music features.
         let fluid = self.fluid.update(
             &self.music,
@@ -961,7 +1418,8 @@ impl SceneMapper {
         );
 
         // Album Focus: its own block, from last frame's music features like Fluid
-        let album = self.focus.update(&self.music, silent, dt);
+        let onset = live && !silent && (input.onsets > 0 || self.music.onset_event);
+        let album = self.focus.update(&self.music, silent, onset, dt);
 
         SceneParams {
             fluid,
@@ -978,7 +1436,12 @@ impl SceneMapper {
             aurora_band,
             orb_flow: [self.orb_flow, self.orb_rot, self.orb_az[0], self.orb_az[1]],
             orb_band,
-            front_x0: (self.onset_count as f32 * 0.618_034).fract(),
+            // music_mix 0: the legacy golden-ratio origin; otherwise only a bass onset moves it (<= 0.08, eased)
+            front_x0: if mm > 0.0 {
+                au.front_x0
+            } else {
+                (self.onset_count as f32 * 0.618_034).fract()
+            },
             fx: mg_gfx::scene::Fx::default(), // the runner fills it from the scene switch
             // the runner adds geometry, cover weights, text pocket and bar to the music fields
             album,
@@ -988,6 +1451,21 @@ impl SceneMapper {
             bars: self.bars,
             peaks: self.peaks,
             bright,
+            react: mg_gfx::scene::React {
+                flash: sp.layers.flash.map(scale),
+                ring_size: if mm > 0.0 {
+                    sp.layers.ring_size
+                } else {
+                    [0.0; 2]
+                },
+                haze: scale(sp.layers.haze),
+                glow: scale(sp.layers.glow),
+                swell: scale(sp.layers.swell),
+                bar_lift: scale(sp.layers.bar_lift),
+                hue: scale(sp.layers.hue),
+                bright: scale(sp.layers.bright),
+                shimmer: scale(au.shimmer),
+            },
         }
     }
 }
@@ -1072,6 +1550,15 @@ mod tests {
     #[test]
     fn aurora_bands_follow_frequency_and_phases_stay_wrapped_and_continuous() {
         let mut m = SceneMapper::new(MapTuning::default());
+        // loud, energetic music: the Aurora flow now follows the music features (level x calm), not the frame energy alone
+        m.observe_music(
+            &MusicFeatures {
+                level: 0.9,
+                calm: 0.0,
+                ..MusicFeatures::default()
+            },
+            true,
+        );
         // energy only in the lowest bands: ribbon 0 (bass) must be taller than ribbon 3 (treble)
         let mut bands = [0.0f32; mg_dsp::MAX_BANDS];
         for b in bands.iter_mut().take(10) {
@@ -1894,6 +2381,7 @@ pub(crate) mod fluid_tests {
             crest_db: f32::INFINITY,
             calm: f32::NAN,
             build: 1e30,
+            seeding: false,
         };
         let f = AudioFrame {
             rms_db: f32::NAN,
@@ -2296,6 +2784,7 @@ mod fluid_gpu_tests {
             crest_db: 40.0,
             calm: 0.0,
             build: 1.0,
+            seeding: false,
         };
         let hostile = MusicFeatures {
             short: [f32::NAN; mg_dsp::GROUPS],
@@ -2468,6 +2957,7 @@ mod focus_tests {
             m.accent[5] = 0.5;
             if i.is_multiple_of(20) {
                 m.accent[1] = 0.6;
+                m.onset_event = true;
             }
         };
         let (n, r) = (feed_with(false, 6.0, busy), feed_with(true, 6.0, busy));
@@ -2532,6 +3022,7 @@ mod focus_tests {
         let sw = feed(3.0, |i, m| {
             if (60..63).contains(&i) {
                 m.accent[1] = 0.6;
+                m.onset_event = true;
             }
         });
         let peak = sw.iter().map(|a| a.spill).fold(0.0, f32::max);
@@ -2540,17 +3031,112 @@ mod focus_tests {
             "swell {peak} vs {rest}"
         );
         // a build that falls from 0.9 to 0.2 inside one second
-        let dr = feed(5.0, |i, m| m.build = if i < 120 { 0.9 } else { 0.2 });
+        let dr = feed(5.0, |i, m| {
+            m.build = if i < 120 { 0.9 } else { 0.2 };
+            m.onset_event = i == 125; // the drop's downbeat
+        });
         let peak = dr.iter().map(|a| a.spill).fold(0.0, f32::max);
         assert!(peak > rest * 1.07, "drop {peak} vs {rest}");
         // accents closer than the refractory 250 ms are one swell: four accents 100 ms apart stay under +12 %
         let burst = feed(3.0, |i, m| {
             if [60, 66, 72, 78].contains(&i) {
                 m.accent[1] = 0.6;
+                m.onset_event = true;
             }
         });
         let peak = burst.iter().map(|a| a.spill).fold(0.0, f32::max);
         assert!(peak < rest * 1.12, "refractory: {peak} vs {rest}");
+    }
+
+    /// An accent alone never starts a swell and a falling build alone never starts a drop: a detected onset only
+    /// CONFIRMS one that is already rising.
+    #[test]
+    fn swells_and_drops_need_a_confirming_onset() {
+        let rest = feed(3.0, |_, _| {}).last().unwrap().spill;
+        let peak = |t: &[FocusParams]| t.iter().map(|a| a.spill).fold(0.0, f32::max);
+        let no_onset = feed(3.0, |i, m| {
+            if (60..63).contains(&i) {
+                m.accent[1] = 0.6;
+            }
+        });
+        assert!(
+            peak(&no_onset) < rest * 1.01,
+            "no swell without an onset: {}",
+            peak(&no_onset)
+        );
+        let late = feed(3.0, |i, m| {
+            if (60..63).contains(&i) {
+                m.accent[1] = 0.6;
+            }
+            m.onset_event = i == 90; // 0.5 s after the accent: too late to confirm it
+        });
+        assert!(
+            peak(&late) < rest * 1.01,
+            "a stale onset does not confirm: {}",
+            peak(&late)
+        );
+        let drop_no_onset = feed(5.0, |i, m| m.build = if i < 120 { 0.9 } else { 0.2 });
+        let rest_d = drop_no_onset[60].spill;
+        assert!(
+            peak(&drop_no_onset[130..]) < rest_d * 1.02,
+            "no drop without an onset"
+        );
+    }
+
+    /// While the tracker is seeding, accents are zero for the mapper: no swell, no twinkle, no spill attack.
+    #[test]
+    fn the_seed_window_holds_every_onset_visual_and_the_spill_only_releases() {
+        let t = feed(1.0, |i, m| {
+            m.seeding = i < 30;
+            m.agc = [1.0; mg_dsp::GROUPS];
+            m.accent = [0.9; mg_dsp::GROUPS];
+            m.onset_event = true;
+        });
+        assert!(
+            t[..30].iter().all(|a| a.twinkle == 0.0),
+            "no twinkle while seeding"
+        );
+        let start = t[0].spill;
+        assert!(
+            t[..30].iter().all(|a| a.spill <= start + 1e-4),
+            "spill never attacks while seeding"
+        );
+        assert!(
+            t[59].twinkle > 0.5 && t[59].spill > start + 0.05,
+            "everything is back after the seed window"
+        );
+    }
+
+    /// onset_density changes only how fast a swell dies away, never whether or how high it rises.
+    #[test]
+    fn onset_density_only_changes_the_decay() {
+        let run = |density: f32, accent: f32| {
+            feed(3.0, |i, m| {
+                m.onset_density = density;
+                if (60..63).contains(&i) {
+                    m.accent[1] = accent;
+                    m.onset_event = true;
+                }
+            })
+        };
+        let (slow, dense) = (run(0.0, 0.6), run(4.0, 0.6));
+        let (base_slow, base_dense) = (run(0.0, 0.0), run(4.0, 0.0));
+        let peak = |t: &[FocusParams]| t.iter().map(|a| a.spill).fold(0.0, f32::max);
+        let rest = base_slow[0].spill;
+        assert!(
+            (peak(&slow) - peak(&dense)).abs() < 0.01 * rest,
+            "same peak {} {}",
+            peak(&slow),
+            peak(&dense)
+        );
+        // the swell's own contribution (spill with the accent minus spill without it), 0.6 s after the accent
+        let tail = |t: &[FocusParams], b: &[FocusParams]| t[100].spill - b[100].spill;
+        assert!(
+            tail(&dense, &base_dense) < 0.7 * tail(&slow, &base_slow),
+            "dense rhythm decays faster: {} vs {}",
+            tail(&dense, &base_dense),
+            tail(&slow, &base_slow)
+        );
     }
 
     #[test]
@@ -2574,3 +3160,6 @@ mod focus_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod reactive_tests;

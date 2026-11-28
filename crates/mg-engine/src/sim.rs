@@ -90,6 +90,8 @@ pub struct Tick {
     pub t: f32,
     pub frame: AudioFrame,
     pub onsets: u32,
+    /// Strongest onset strength (0..1) among this tick's onsets, as handed to the mapper.
+    pub onset_strength: f32,
     pub params: SceneParams,
     pub music: MusicFeatures,
 }
@@ -148,6 +150,8 @@ impl Sim {
                 *music = tracker.step(f);
             });
             let dt = 1.0 / self.fps;
+            // this tick's features first: the mapper's music layers must see the onset's own accent, not last tick's
+            self.mapper.observe_music(&self.music, true);
             let params = self.mapper.update(
                 &Input {
                     frame: &self.last,
@@ -158,12 +162,12 @@ impl Sim {
                 },
                 dt,
             );
-            self.mapper.observe_music(&self.music, true);
             self.ticks += 1;
             out.push(Tick {
                 t: self.ticks as f32 * dt,
                 frame: self.last,
                 onsets,
+                onset_strength: strength,
                 params,
                 music: *self.mapper.music(),
             });
@@ -556,10 +560,16 @@ mod tests {
     }
 
     /// FNV-1a over the packed GPU bytes of every tick (golden: music plumbing must not change GPU output).
-    fn pack_hash(name: &str) -> u64 {
+    /// `mix` is `MapTuning::music_mix`. At mix 0 only the pre-reactivity bytes are hashed and the appended music block
+    /// (ex6..ex8, bytes 1376..) must be all zero; at any other mix every byte is hashed.
+    fn pack_hash(name: &str, mix: f32) -> u64 {
         let x = fixture(name, SR).unwrap();
+        let tune = MapTuning {
+            music_mix: mix,
+            ..MapTuning::default()
+        };
         let mut h = 0xcbf2_9ce4_8422_2325u64;
-        for t in run(&x[..sec(3.0).min(x.len())], 60.0) {
+        for t in Sim::new(SR, 60.0, tune).run(&x[..sec(3.0).min(x.len())]) {
             for (i, b) in t.params.pack((1280, 720)).into_iter().enumerate() {
                 // Album Focus moved to its own uniform block (FocusParams): ex2 and ex3.x / .z / .w of the shared block
                 // are retired and no scene reads them. Every byte that is still live is hashed.
@@ -568,6 +578,13 @@ mod tests {
                 } else {
                     b
                 };
+                if mix == 0.0 && i >= 1376 {
+                    assert_eq!(
+                        b, 0,
+                        "the music block must be zero at music_mix 0 (byte {i})"
+                    );
+                    continue;
+                }
                 h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
             }
         }
@@ -579,8 +596,13 @@ mod tests {
         // Captured from the code BEFORE the music plumbing existed (3 s of each fixture at 60 fps, 1280x720), with the
         // retired Focus bytes masked: the same masked hash was recomputed on the unchanged parent commit (a8cb2c0), so
         // every byte that is still read by a scene is identical to what it was.
-        assert_eq!(pack_hash("kick"), 0x62ad_de97_0db8_b8d4);
-        assert_eq!(pack_hash("demo"), 0x5fd9_bb52_3c3a_dc1e);
+        // music_mix 0 reproduces the pre-reactivity bytes exactly (the music block, appended after them, is all zero)
+        assert_eq!(pack_hash("kick", 0.0), 0x62ad_de97_0db8_b8d4);
+        assert_eq!(pack_hash("demo", 0.0), 0x5fd9_bb52_3c3a_dc1e);
+        // INTENTIONAL change (music reactivity, default music_mix 1): the bytes now include the music layers.
+        // Old (mix 0, unchanged above): kick 0x62ad_de97_0db8_b8d4, demo 0x5fd9_bb52_3c3a_dc1e. Values after the class/rate-limit pass (first M4 values: kick 0x6035_f890_5393_3779, demo 0xe4a6_0fd1_bfd2_b0f6):
+        assert_eq!(pack_hash("kick", 1.0), 0xcad9_d466_85fa_e3cf);
+        assert_eq!(pack_hash("demo", 1.0), 0x1a82_412b_5767_d68d);
     }
 
     /// Mean of a per-tick music value over the last second of a 6 s run.
